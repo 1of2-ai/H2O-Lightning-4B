@@ -13,6 +13,7 @@ import Foundation
 ///     and 0..4 aspect-bucketed images (up to 1280×736 / 736×1280 high-res desktop buckets).
 ///   - `localizeBox(...)` for stateful causal constrained JSON `{"bbox_2d":[x1,y1,x2,y2]}` decode
 ///     (4096-token KV context), Platt confidence calibration, and two-way `present` probability.
+@available(macOS 27.0, *)
 public final class H2ODecider: @unchecked Sendable {
     public enum QuestionType: String, Sendable, Codable {
         case choice

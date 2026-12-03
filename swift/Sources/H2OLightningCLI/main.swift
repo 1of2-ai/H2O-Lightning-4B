@@ -31,7 +31,14 @@ struct H2OLightningCLI {
         if backend == "metal" {
             try await runMetal(cmd: cmd, args: args)
         } else {
-            try await runCoreAI(cmd: cmd, args: args)
+            if #available(macOS 27.0, *) {
+                try await runCoreAI(cmd: cmd, args: args)
+            } else {
+                throw NSError(
+                    domain: "H2OLightningCLI", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "The --backend coreai reference engine requires macOS 27.0+. Use --backend metal on macOS 26.0+."]
+                )
+            }
         }
     }
 
@@ -276,6 +283,7 @@ struct H2OLightningCLI {
 
     // MARK: - Core AI Reference Backend
 
+    @available(macOS 27.0, *)
     static func runCoreAI(cmd: String, args: [String]) async throws {
         let highRes = args.contains("--high-res")
         let decider: H2ODecider
@@ -427,6 +435,7 @@ struct H2OLightningCLI {
         return String(decoding: data, as: UTF8.self)
     }
 
+    @available(macOS 27.0, *)
     static func parseOptionsCoreAI(question: [String: Any], type: H2ODecider.QuestionType) -> [H2ODecider.OptionItem] {
         parseOptionsMetal(question: question, type: H2OMetalDecider.QuestionType(rawValue: type.rawValue) ?? .choice)
             .map { H2ODecider.OptionItem(name: $0.name, description: $0.description) }
