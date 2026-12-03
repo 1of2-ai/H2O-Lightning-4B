@@ -607,23 +607,14 @@ kernel void gdn_chunk_recurrence(
     }
 
     threadgroup float Vnew[64 * 32];   // 8 KB: u_t = U_t - W_t @ S
-    threadgroup float X_sh[16 * 128];  // 8 KB: reused for W, Q, K_dec, and inter/intra combine
-    threadgroup float gc_sh[64];       // 256 B
-    threadgroup float diag[64];        // 256 B (decay_end * I_8 for zero-spill state decay!)
-    // Total shared memory = 16.5 KB!
+    threadgroup float X_sh[16 * 128];  // 8 KB: reused for W, Q, diag_decay, K_dec, and inter/intra combine
+    // Total shared memory = EXACT 16,384 B (16.0 KB -> 2x threadgroup occupancy on all 32 KB Apple GPUs!)
 
     for (uint c = 0; c < p.numChunks; ++c) {
         const uint t0 = c * 64u;
         const int len = (int)min(64u, p.S - t0);
         const bool stateIsZero = (c == 0u && p.useCache == 0u);
         const bool needStateUpdate = (p.useCache == 1u) || (c + 1u < p.numChunks);
-
-        if ((int)tid < len) {
-            gc_sh[tid] = g_cum[(t0 + tid) * 32u + vh];
-        } else if (tid < 64u) {
-            gc_sh[tid] = 0.0f;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // (a) Vnew[0..len-1, 0..31] = U - W @ S (if stateIsZero -> just load U directly!)
         if (stateIsZero) {
@@ -736,7 +727,7 @@ kernel void gdn_chunk_recurrence(
                 uint r = tid >> 3;
                 uint c4 = tid & 7u;
                 if (m0 + (int)r < len) {
-                    float eg = exp(gc_sh[m0 + (int)r]);
+                    float eg = exp(g_cum[(t0 + (uint)(m0 + (int)r)) * 32u + vh]);
                     float4 vInter = reinterpret_cast<threadgroup float4*>(X_sh)[tid];
                     float4 vIntra = reinterpret_cast<threadgroup float4*>(X_sh + 512u)[tid];
                     *reinterpret_cast<device float4*>(core_out + (t0 + (uint)m0 + r) * 4096u + vh * 128u + v0 + (c4 << 2)) =
@@ -765,19 +756,21 @@ kernel void gdn_chunk_recurrence(
 
         // (c) Update register-resident state S <- exp(g_end)*S + K_dec^T @ Vnew
         if (needStateUpdate) {
-            const float g_end = gc_sh[len - 1];
+            const float g_end = g_cum[(t0 + (uint)(len - 1)) * 32u + vh];
             if (!stateIsZero) {
                 const float decay_end = exp(g_end);
+                // Reuse dead X_sh[0..63] for diag_end * I_8 (zero extra TG memory!)
                 if (tid < 64u) {
-                    diag[tid] = ((tid >> 3) == (tid & 7u)) ? decay_end : 0.0f;
+                    X_sh[tid] = ((tid >> 3) == (tid & 7u)) ? decay_end : 0.0f;
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 simdgroup_matrix<float, 8, 8> diagMat;
-                simdgroup_load(diagMat, diag, 8u);
+                simdgroup_load(diagMat, X_sh, 8u);
                 #pragma clang loop unroll(full)
                 for (uint kb = 0; kb < 16u; ++kb) {
                     simdgroup_multiply(sAcc[kb], sAcc[kb], diagMat);
                 }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
 
             for (int m0 = 0; m0 < len; m0 += 16) {
@@ -786,7 +779,7 @@ kernel void gdn_chunk_recurrence(
                     uint c4 = e & 31u;
                     float4 kv = float4(0.0f);
                     if (m0 + (int)r < len) {
-                        float sc = exp(g_end - gc_sh[m0 + (int)r]);
+                        float sc = exp(g_end - g_cum[(t0 + (uint)(m0 + (int)r)) * 32u + vh]);
                         kv = *reinterpret_cast<const device float4*>(qkv_act + (t0 + (uint)(m0 + (int)r)) * 8192u + 2048u + kh * 128u + (c4 << 2)) * sc;
                     }
                     reinterpret_cast<threadgroup float4*>(X_sh)[e] = kv;

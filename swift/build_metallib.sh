@@ -55,6 +55,8 @@ if [ "$VERIFY_ARCHS" -eq 1 ]; then
       {"compute_function": "gdn_gated_rmsnorm"},
       {"compute_function": "attn_qknorm_mrope_scatter"},
       {"compute_function": "flash_attn_decode_gqa"},
+      {"compute_function": "flash_attn_decode_splitk_part"},
+      {"compute_function": "flash_attn_decode_splitk_reduce"},
       {"compute_function": "vit_qkv_rope_split"},
       {"compute_function": "embed_int8_scatter"},
       {"compute_function": "fused_add_rmsnorm"},

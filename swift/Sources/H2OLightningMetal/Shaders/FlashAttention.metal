@@ -12,6 +12,7 @@ struct AttnParams {
     uint isBidirectional; // 1 = two-way (no mask), 0 = causal (k <= cacheOffset + q)
     uint lastTokenOnly;   // 1 = Layer 31 decide (read query row S - 1 in flash_attn_decode_gqa)
     float rmsEps;         // 1e-6
+    uint splitK;          // Split-K partitions for flash_attn_decode_splitk (1, 2, 4, or 8)
 };
 
 // ============================================================================
@@ -341,8 +342,134 @@ kernel void flash_attn_decode_gqa(
 }
 
 // ============================================================================
+// 3b. Split-K Decode Attention for High-Core GPUs (Pro/Max/Ultra: 32..128 TGs!)
+//     Pass 1 (`part`): Grid (16, splitK, 1), TG (128, 1, 1) -> PartialOut [16, splitK, 258] float
+//     Pass 2 (`reduce`): Grid (16, 1, 1), TG (32, 1, 1) -> Out [1, 16, 256] half
+// ============================================================================
+kernel void flash_attn_decode_splitk_part(
+    const device half* Q [[buffer(0)]],        // [16, S, 256] head-major
+    const device half* K [[buffer(1)]],        // [4, kvStride, 256] head-major
+    const device half* V [[buffer(2)]],        // [4, kvStride, 256] head-major
+    device float* PartialOut [[buffer(3)]],    // [16, splitK, 258] float: [m, l, O[0..255]]
+    constant AttnParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint qh = tgid.x;
+    const uint sp = tgid.y;
+    if (qh >= 16u || sp >= p.splitK) return;
+
+    const uint chunk = (p.kvLen + p.splitK - 1u) / p.splitK;
+    const uint kvStart = sp * chunk;
+    const uint kvEnd = min(p.kvLen, kvStart + chunk);
+
+    device float* dst = PartialOut + (qh * p.splitK + sp) * 258u;
+    if (kvStart >= kvEnd) {
+        if (simd_id == 0u) {
+            if (lane == 0u) { dst[0] = -1e30f; dst[1] = 0.0f; }
+            *reinterpret_cast<device float4*>(dst + 2u + lane * 8u) = float4(0.0f);
+            *reinterpret_cast<device float4*>(dst + 2u + lane * 8u + 4u) = float4(0.0f);
+        }
+        return;
+    }
+
+    const uint kvh = qh >> 2;
+    const uint qRow = (p.lastTokenOnly != 0) ? (p.S - 1u) : 0u;
+    const uint qOff = (qh * p.S + qRow) * 256u;
+    const device half4* qPtr = reinterpret_cast<const device half4*>(Q + qOff + lane * 8u);
+    float4 q0 = float4(qPtr[0]) * 0.0625f;
+    float4 q1 = float4(qPtr[1]) * 0.0625f;
+
+    const device half* Kh = K + kvh * p.kvStride * 256u;
+    const device half* Vh = V + kvh * p.kvStride * 256u;
+
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+
+    for (uint pos = kvStart + simd_id; pos < kvEnd; pos += 4u) {
+        const device half4* kPtr = reinterpret_cast<const device half4*>(Kh + pos * 256u + lane * 8u);
+        float s = simd_sum(dot(q0, float4(kPtr[0])) + dot(q1, float4(kPtr[1])));
+        float m_new = max(m_i, s);
+        float alpha = (m_i > -1e29f) ? exp(m_i - m_new) : 0.0f;
+        float w = exp(s - m_new);
+        const device half4* vPtr = reinterpret_cast<const device half4*>(Vh + pos * 256u + lane * 8u);
+        o0 = o0 * alpha + w * float4(vPtr[0]);
+        o1 = o1 * alpha + w * float4(vPtr[1]);
+        l_i = l_i * alpha + w;
+        m_i = m_new;
+    }
+
+    threadgroup float m_sh[4];
+    threadgroup float l_sh[4];
+    threadgroup float o_sh[4][256];
+    if (lane == 0u) { m_sh[simd_id] = m_i; l_sh[simd_id] = l_i; }
+    *reinterpret_cast<threadgroup float4*>(o_sh[simd_id] + lane * 8u) = o0;
+    *reinterpret_cast<threadgroup float4*>(o_sh[simd_id] + lane * 8u + 4u) = o1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (simd_id == 0u) {
+        float m_all = max(max(m_sh[0], m_sh[1]), max(m_sh[2], m_sh[3]));
+        float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+        float l_all = 0.0f;
+        #pragma clang loop unroll(full)
+        for (int s = 0; s < 4; ++s) {
+            if (m_sh[s] > -1e29f) {
+                float sc = exp(m_sh[s] - m_all);
+                l_all += l_sh[s] * sc;
+                acc0 += *reinterpret_cast<threadgroup float4*>(o_sh[s] + lane * 8u) * sc;
+                acc1 += *reinterpret_cast<threadgroup float4*>(o_sh[s] + lane * 8u + 4u) * sc;
+            }
+        }
+        if (lane == 0u) { dst[0] = m_all; dst[1] = l_all; }
+        *reinterpret_cast<device float4*>(dst + 2u + lane * 8u) = acc0;
+        *reinterpret_cast<device float4*>(dst + 2u + lane * 8u + 4u) = acc1;
+    }
+}
+
+kernel void flash_attn_decode_splitk_reduce(
+    const device float* PartialIn [[buffer(0)]], // [16, splitK, 258] float
+    const device half* Gate [[buffer(1)]],       // [16, S, 256] head-major
+    device half* Out [[buffer(2)]],              // [1, 16, 256] token-major
+    constant AttnParams& p [[buffer(3)]],
+    uint qh [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (qh >= 16u) return;
+    const uint splitK = p.splitK;
+    const device float* headBase = PartialIn + qh * splitK * 258u;
+
+    float m_all = -1e30f;
+    for (uint s = 0; s < splitK; ++s) {
+        m_all = max(m_all, headBase[s * 258u]);
+    }
+    float l_all = 0.0f;
+    float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
+    for (uint s = 0; s < splitK; ++s) {
+        const device float* rec = headBase + s * 258u;
+        float ms = rec[0];
+        if (ms > -1e29f) {
+            float sc = exp(ms - m_all);
+            l_all += rec[1] * sc;
+            acc0 += *reinterpret_cast<const device float4*>(rec + 2u + lane * 8u) * sc;
+            acc1 += *reinterpret_cast<const device float4*>(rec + 2u + lane * 8u + 4u) * sc;
+        }
+    }
+    float invL = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+    const uint qRow = (p.lastTokenOnly != 0) ? (p.S - 1u) : 0u;
+    const uint qOff = (qh * p.S + qRow) * 256u;
+    const device half4* gPtr = reinterpret_cast<const device half4*>(Gate + qOff + lane * 8u);
+    float4 g0 = 1.0f / (1.0f + exp(-float4(gPtr[0])));
+    float4 g1 = 1.0f / (1.0f + exp(-float4(gPtr[1])));
+    device half4* oPtr = reinterpret_cast<device half4*>(Out + qh * 256u + lane * 8u);
+    oPtr[0] = half4(acc0 * invL * g0);
+    oPtr[1] = half4(acc1 * invL * g1);
+}
+
+// ============================================================================
 // 4. ViT QKV Unpack + 2D Rotary -> Head-Major Q, K, V [16, N, 64] half
-//    Input: qkv [N, 3072] float (packed [3, 16, 64] per token matching HF!)
+//    Input: qkv [N, 3072] half (packed [3, 16, 64] per token — 2x less DRAM traffic!)
 //    Grid: (16, N, 1), threadgroup: (64, 1, 1)
 // ============================================================================
 struct VitAttnParams {
@@ -352,7 +479,7 @@ struct VitAttnParams {
 };
 
 kernel void vit_qkv_rope_split(
-    const device float* qkv [[buffer(0)]],     // [N, 3072] float
+    const device half* qkv [[buffer(0)]],      // [N, 3072] half
     const device float* rot_cos [[buffer(1)]], // [N, 64] float
     const device float* rot_sin [[buffer(2)]], // [N, 64] float
     device half* Q_out [[buffer(3)]],          // [16, N, 64] half
@@ -369,9 +496,9 @@ kernel void vit_qkv_rope_split(
     const uint base = n * 3072u + h * 64u;
     threadgroup float qsh[64];
     threadgroup float ksh[64];
-    float qv = qkv[base + d];
-    float kv = qkv[base + 1024u + d];
-    float vv = qkv[base + 2048u + d];
+    float qv = float(qkv[base + d]);
+    float kv = float(qkv[base + 1024u + d]);
+    float vv = float(qkv[base + 2048u + d]);
     qsh[d] = qv;
     ksh[d] = kv;
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -52,6 +52,8 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     public let attnQKNormMRoPEScatter: MTLComputePipelineState
     public let flashAttn2Backbone: MTLComputePipelineState
     public let flashAttnDecodeGQA: MTLComputePipelineState
+    public let flashAttnDecodeSplitKPart: MTLComputePipelineState
+    public let flashAttnDecodeSplitKReduce: MTLComputePipelineState
     public let vitQKVRopeSplit: MTLComputePipelineState
     public let flashAttn2VitMMA: MTLComputePipelineState
 
@@ -110,6 +112,8 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         self.attnQKNormMRoPEScatter = try makePSO("attn_qknorm_mrope_scatter")
         self.flashAttn2Backbone = try makePSO("flash_attn2_backbone")
         self.flashAttnDecodeGQA = try makePSO("flash_attn_decode_gqa")
+        self.flashAttnDecodeSplitKPart = try makePSO("flash_attn_decode_splitk_part")
+        self.flashAttnDecodeSplitKReduce = try makePSO("flash_attn_decode_splitk_reduce")
         self.vitQKVRopeSplit = try makePSO("vit_qkv_rope_split")
         self.flashAttn2VitMMA = try makePSO("flash_attn2_vit_mma")
 
@@ -165,9 +169,11 @@ public struct AttnParams {
     public var isBidirectional: UInt32
     public var lastTokenOnly: UInt32
     public var rmsEps: Float
-    public init(S: UInt32, kvLen: UInt32, kvStride: UInt32, cacheOffset: UInt32 = 0, isBidirectional: UInt32 = 1, lastTokenOnly: UInt32 = 0, rmsEps: Float = 1e-6) {
+    public var splitK: UInt32
+    public init(S: UInt32, kvLen: UInt32, kvStride: UInt32, cacheOffset: UInt32 = 0, isBidirectional: UInt32 = 1, lastTokenOnly: UInt32 = 0, rmsEps: Float = 1e-6, splitK: UInt32 = 1) {
         self.S = S; self.kvLen = kvLen; self.kvStride = kvStride; self.cacheOffset = cacheOffset
         self.isBidirectional = isBidirectional; self.lastTokenOnly = lastTokenOnly; self.rmsEps = rmsEps
+        self.splitK = splitK
     }
 }
 

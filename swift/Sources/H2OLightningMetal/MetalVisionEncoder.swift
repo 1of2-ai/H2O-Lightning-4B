@@ -65,12 +65,11 @@ public final class MetalVisionEncoder: @unchecked Sendable {
     private var patchesBuf: MTLBuffer?
     private var xFP32: MTLBuffer?
     private var normedFP16: MTLBuffer?
-    private var qkvBuf: MTLBuffer?
     private var qHead: MTLBuffer?
     private var kHead: MTLBuffer?
     private var vHead: MTLBuffer?
     private var attnOutFP16: MTLBuffer?
-    private var mlpFP16: MTLBuffer?
+    private var mlpFP16: MTLBuffer? // also aliases QKV FP16 [N, 3072] during attention sub-block!
 
     // Tiny reusable BICUBIC coeff staging buffers (also lazy)
     private var hXminBuf: MTLBuffer?
@@ -87,7 +86,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
     /// Total GPU scratch bytes currently allocated by the vision encoder (`0` before first `encode`).
     public var allocatedScratchBytes: Int {
         let bufs: [MTLBuffer?] = [
-            rgbBuf, horizBuf, patchesBuf, xFP32, normedFP16, qkvBuf,
+            rgbBuf, horizBuf, patchesBuf, xFP32, normedFP16,
             qHead, kHead, vHead, attnOutFP16, mlpFP16,
             hXminBuf, hCntBuf, hCoeffBuf, vXminBuf, vCntBuf, vCoeffBuf
         ]
@@ -151,7 +150,6 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         self.patchesBuf = priv(N * 1536 * 2)
         self.xFP32 = priv(N * 1024 * 4)
         self.normedFP16 = priv(N * 1024 * 2)
-        self.qkvBuf = priv(N * 3072 * 4)
         self.qHead = priv(16 * N * 64 * 2)
         self.kHead = priv(16 * N * 64 * 2)
         self.vHead = priv(16 * N * 64 * 2)
@@ -227,7 +225,6 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         let patchesBuf = self.patchesBuf!
         let xFP32 = self.xFP32!
         let normedFP16 = self.normedFP16!
-        let qkvBuf = self.qkvBuf!
         let qHead = self.qHead!
         let kHead = self.kHead!
         let vHead = self.vHead!
@@ -316,13 +313,13 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         // 3. 24 Transformer Blocks
         var vitAttnP = VitAttnParams(N: UInt32(N), numHeads: 16, headDim: 64)
         for blk in layers {
-            // Attention sub-block
+            // Attention sub-block (FP16 QKV aliases dead mlpFP16 -> 2x less QKV bandwidth & -45 MiB RAM!)
             encodeLN(wOff: blk.norm1W, bOff: blk.norm1B)
             encodeGemm(A: normedFP16, wOff: blk.qkvW, bOff: blk.qkvB, resid: xFP32,
-                       out32: qkvBuf, out16: attnOutFP16, M: N, Ndim: 3072, K: 1024, mode: 0)
+                       out32: xFP32, out16: mlpFP16, M: N, Ndim: 3072, K: 1024, mode: 4)
 
             enc.setComputePipelineState(pso.vitQKVRopeSplit)
-            enc.setBuffer(qkvBuf, offset: 0, index: 0)
+            enc.setBuffer(mlpFP16, offset: 0, index: 0)
             enc.setBuffer(wBuf, offset: tables.rotCosOff, index: 1)
             enc.setBuffer(wBuf, offset: tables.rotSinOff, index: 2)
             enc.setBuffer(qHead, offset: 0, index: 3)
