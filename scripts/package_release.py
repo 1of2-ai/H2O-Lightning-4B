@@ -1,15 +1,27 @@
-"""Assemble final macOS 27.2+ shipping bundle under `exports/release/H2O-Lightning-4B-CoreAI-v2.0.3/`
-with universal portable `.aimodel` assets (runs on all Apple Silicon Macs via on-device GPU specialization),
-descriptor.json, verbatim H2O v2.0.3 assets, gate receipts G0-G5, and SHA256SUMS."""
+"""Assemble final macOS 27.2+ shipping bundles under `exports/release/`:
+  1. `H2O-Lightning-4B-Metal-v2.0.3/`  — Primary bare-metal Metal 4 / MPP bundle (single 4.075 GiB
+     zero-copy `mmap` `.h2ometal` payload + verbatim H2O v2.0.3 assets + Metal receipts + SHA256SUMS).
+  2. `H2O-Lightning-4B-CoreAI-v2.0.3/` — Reference universal portable `.aimodel` Core AI bundle.
+"""
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+
+VERBATIM_H2O_FILES = (
+    "serve_config.json",
+    "tokenizer_contract.json",
+    "calhead_4b_yfr.json",
+    "calhead_4b_yfr.npz",
+    "LICENSE",
+    "NOTICE",
+)
 
 
 def sha256_file(path: Path) -> str:
@@ -26,35 +38,99 @@ def dir_size(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-def main() -> None:
-    model_dir = ROOT / "models" / "h2o-lightning-4b-v2.0.3"
-    rel = ROOT / "exports" / "release" / "H2O-Lightning-4B-CoreAI-v2.0.3"
+def copy_verbatim_h2o(model_dir: Path, dst: Path) -> None:
+    for fname in VERBATIM_H2O_FILES:
+        src = model_dir / fname
+        if src.exists():
+            shutil.copy2(src, dst / fname)
+    shutil.copytree(model_dir / "tokenizer", dst / "tokenizer")
+
+
+def package_metal(model_dir: Path) -> None:
+    weights_src = ROOT / "exports/metal/h2o_lightning_4b_q4q8.h2ometal"
+    if not weights_src.exists():
+        raise FileNotFoundError(f"Missing Metal weights archive: {weights_src}")
+
+    rel = ROOT / "exports/release/H2O-Lightning-4B-Metal-v2.0.3"
     if rel.exists():
         shutil.rmtree(rel)
     rel.mkdir(parents=True)
 
-    # 1. Copy verbatim H2O v2.0.3 contract, tokenizer, calibrator, and license files
-    for fname in (
-        "serve_config.json",
-        "tokenizer_contract.json",
-        "calhead_4b_yfr.json",
-        "calhead_4b_yfr.npz",
-        "LICENSE",
-        "NOTICE",
-    ):
-        src = model_dir / fname
-        if src.exists():
-            shutil.copy2(src, rel / fname)
-    shutil.copytree(model_dir / "tokenizer", rel / "tokenizer")
+    copy_verbatim_h2o(model_dir, rel)
 
-    # 2. Copy metadata + configs + gate receipts
+    # Copy Metal receipts
     (rel / "receipts").mkdir()
     for rname in (
-        "work/gate_vision_g1.json",
-        "work/gate_g2_g3_g4_q4km_attn6.json",
-        "work/gate_swift_g5.json",
-        "work/dev_eval_q4_km.json",
-        "work/dev_eval_q4_km_attn6.json",
+        "receipts/gate_metal_vision_g1.json",
+        "receipts/gate_metal_all.json",
+        "receipts/bench_metal.json",
+    ):
+        p = ROOT / rname
+        if p.exists():
+            shutil.copy2(p, rel / "receipts" / p.name)
+
+    # Symlink the single 4.075 GiB zero-copy mmap payload directly at bundle root for H2OMetalDecider(bundleDir:)
+    (rel / weights_src.name).symlink_to(weights_src)
+    w_bytes = weights_src.stat().st_size
+
+    descriptor = {
+        "name": "H2O-Lightning-4B-Metal",
+        "source_repo": "h2oai/H2O-Lightning-4B",
+        "source_version": "v2.0.3",
+        "license": "Apache-2.0",
+        "min_os": {"macOS": "27.2"},
+        "engine": "H2OLightningMetal (Swift 6.4 + Metal 4.0 + MetalPerformancePrimitives, zero third-party deps)",
+        "hardware": "Apple Silicon Mac (M1-M6+, zero runtime shader compilation via precompiled .metallib)",
+        "architecture": {
+            "backbone": "Qwen3.5-4B hybrid (24x Chunked WY FP32-MMA GatedDeltaNet + 8x Metal 4 MPP FlashAttention-2)",
+            "quantization": "affine_q4_q8_g32 (128x int8_g32, 72x uint4_g32, 49x FP16, per-row int8 embeddings, exact 283-row readout_lm_head)",
+            "vision": "Qwen3.5 ViT FP16-GEMM / FP32-LN-residual + MPP FlashAttention-2 + GPU bit-exact Pillow BICUBIC across 6 buckets (s448, l960x544, p544x960, s896, l1280x736, p736x1280)",
+            "box_ctx": 4096,
+            "features": [
+                "zero_copy_mmap_2ms_load",
+                "two_way_bidirectional",
+                "yfr_residual_calibrator",
+                "noul_floor_0.801",
+                "idk_cutoff_0.80",
+                "wide_labels_255",
+                "box_constrained_json_platt",
+                "multi_image_up_to_4",
+                "reusable_gpu_encoded_image_buffer",
+                "zero_blit_prefix_session",
+                "packed_multi_request_batching",
+            ],
+        },
+        "total_bundle_bytes": w_bytes,
+        "total_bundle_gib": round(w_bytes / (1024**3), 3),
+        "weights_file": weights_src.name,
+    }
+    (rel / "descriptor.json").write_text(json.dumps(descriptor, indent=2) + "\n")
+
+    lines = []
+    for f in sorted(rel.rglob("*")):
+        if f.is_file() and not f.is_symlink() and f.name != "SHA256SUMS":
+            lines.append(f"{sha256_file(f)}  {f.relative_to(rel)}")
+    lines.append(f"{sha256_file(weights_src)}  {weights_src.name}")
+    (rel / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+    print(
+        f"Packaged Metal macOS release bundle at {rel} "
+        f"({descriptor['total_bundle_gib']} GiB single .h2ometal payload, {len(lines)} SHA256 entries)"
+    )
+
+
+def package_coreai(model_dir: Path) -> None:
+    rel = ROOT / "exports/release/H2O-Lightning-4B-CoreAI-v2.0.3"
+    if rel.exists():
+        shutil.rmtree(rel)
+    rel.mkdir(parents=True)
+
+    copy_verbatim_h2o(model_dir, rel)
+
+    (rel / "receipts").mkdir()
+    for rname in (
+        "receipts/gate_vision_g1.json",
+        "receipts/gate_g2_g3_g4_q4km_attn6.json",
+        "receipts/gate_swift_g5.json",
     ):
         p = ROOT / rname
         if p.exists():
@@ -66,13 +142,9 @@ def main() -> None:
         ROOT / "exports/backbone/h2o_lightning_4b_backbone_q4km_attn6_metadata.json",
         rel / "backbone_metadata.json",
     )
-    shutil.copy2(
-        ROOT / "exports/vision/vision_metadata.json",
-        rel / "vision_metadata.json",
-    )
+    shutil.copy2(ROOT / "exports/vision/vision_metadata.json", rel / "vision_metadata.json")
     shutil.copy2(ROOT / "configs/dynamic_q4_km_attn6.yaml", rel / "quant_config.yaml")
 
-    # 3. Link universal portable `.aimodel` assets (single bundle for all Apple Silicon Macs M1-M6+)
     assets_dir = rel / "assets"
     assets_dir.mkdir()
     vision_aimodel = ROOT / "exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel"
@@ -95,8 +167,6 @@ def main() -> None:
         })
 
     total_bytes = sum(a["bytes"] for a in asset_inventory)
-
-    # 4. Write descriptor.json
     descriptor = {
         "name": "H2O-Lightning-4B-CoreAI",
         "source_repo": "h2oai/H2O-Lightning-4B",
@@ -113,24 +183,13 @@ def main() -> None:
             ),
             "max_decide_seq": backbone_meta.get("max_decide_seq", 16384),
             "box_ctx": backbone_meta.get("box_ctx", 4096),
-            "features": [
-                "two_way_bidirectional",
-                "yfr_residual_calibrator",
-                "noul_floor_0.801",
-                "idk_cutoff_0.80",
-                "wide_labels_255",
-                "box_constrained_json_platt",
-                "multi_image_up_to_4",
-                "desktop_high_res_vision_buckets",
-            ],
         },
         "total_bundle_bytes": total_bytes,
         "total_bundle_gib": round(total_bytes / (1024**3), 3),
         "assets": asset_inventory,
     }
-    (rel / "descriptor.json").write_text(json.dumps(descriptor, indent=2))
+    (rel / "descriptor.json").write_text(json.dumps(descriptor, indent=2) + "\n")
 
-    # 5. Generate SHA256SUMS over all regular metadata/contract/receipt files + portable model payloads
     lines = []
     for f in sorted(rel.rglob("*")):
         if f.is_file() and not f.is_symlink() and f.name != "SHA256SUMS":
@@ -141,9 +200,20 @@ def main() -> None:
                 lines.append(f"{sha256_file(inner)}  assets/{label}/{inner.relative_to(p)}")
     (rel / "SHA256SUMS").write_text("\n".join(lines) + "\n")
     print(
-        f"Packaged macOS release bundle at {rel} "
+        f"Packaged Core AI macOS release bundle at {rel} "
         f"({descriptor['total_bundle_gib']} GiB across {len(asset_inventory)} universal .aimodel assets, {len(lines)} SHA256 entries)"
     )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", choices=("metal", "coreai", "all"), default="all")
+    args = ap.parse_args()
+    model_dir = ROOT / "models" / "h2o-lightning-4b-v2.0.3"
+    if args.target in ("metal", "all"):
+        package_metal(model_dir)
+    if args.target in ("coreai", "all"):
+        package_coreai(model_dir)
 
 
 if __name__ == "__main__":

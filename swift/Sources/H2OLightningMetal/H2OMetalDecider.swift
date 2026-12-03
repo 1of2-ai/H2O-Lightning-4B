@@ -223,6 +223,12 @@ public final class H2OMetalDecider: @unchecked Sendable {
         self.layers = lArr
     }
 
+    /// Convenience initializer loading directly from a packaged `H2O-Lightning-4B-Metal-v2.0.3` release bundle directory.
+    public convenience init(bundleDir: URL, initialMaxSeq: Int = 4096, boxCtx: Int = 4096) throws {
+        let weightsURL = bundleDir.appendingPathComponent("h2o_lightning_4b_q4q8.h2ometal")
+        try self.init(modelDir: bundleDir, weightsURL: weightsURL, initialMaxSeq: initialMaxSeq, boxCtx: boxCtx)
+    }
+
     // MARK: - Vision Encoding (Reusable GPU Handle)
 
     public func encodeImage(_ input: ImageInput, preferHighRes: Bool = false) throws -> EncodedImageBuffer {
@@ -347,7 +353,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
         resid: MTLBuffer, rOff: Int = 0,
         delta: MTLBuffer, dOff: Int = 0,
         normOff: Int,
-        out: MTLBuffer,
+        out: MTLBuffer, oOff: Int = 0,
+        auxOff: Int = 0,
         S: Int, addDelta: Bool, tapIndex: Int32 = -1, lastTokenOnly: Bool = false
     ) {
         var rp = RmsNormParams(
@@ -358,8 +365,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
         enc.setBuffer(resid, offset: rOff, index: 0)
         enc.setBuffer(delta, offset: dOff, index: 1)
         enc.setBuffer(store.buffer, offset: normOff, index: 2)
-        enc.setBuffer(out, offset: 0, index: 3)
-        enc.setBuffer(arena.auxResFP16, offset: 0, index: 4)
+        enc.setBuffer(out, offset: oOff, index: 3)
+        enc.setBuffer(arena.auxResFP16, offset: auxOff, index: 4)
         enc.setBytes(&rp, length: MemoryLayout<RmsNormParams>.stride, index: 5)
         enc.dispatchThreadgroups(MTLSize(width: lastTokenOnly ? 1 : S, height: 1, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
@@ -375,7 +382,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
         useCache: Bool,
         cacheOffset: Int,
         computeReadout: Bool,
-        pruneLastLayer: Bool = false
+        pruneLastLayer: Bool = false,
+        readOnlyGdnSession: PrefixSession? = nil
     ) {
         let S = inputIds.count
         arena.ensureSeqCapacity(S)
@@ -484,7 +492,10 @@ public final class H2OMetalDecider: @unchecked Sendable {
                                              threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
                 }
 
-                var gp = GdnParams(S: UInt32(S), useCache: useCache ? 1 : 0)
+                let gdnCacheMode: UInt32 = (readOnlyGdnSession != nil) ? 2 : (useCache ? 1 : 0)
+                let convBuf = readOnlyGdnSession?.convStates ?? arena.convStates
+                let recBuf = readOnlyGdnSession?.recStates ?? arena.recStates
+                var gp = GdnParams(S: UInt32(S), useCache: gdnCacheMode)
                 let convOff = L.cacheIdx * arena.convLayerStride
                 let recOff = L.cacheIdx * arena.recLayerStride
 
@@ -492,16 +503,16 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 enc.setComputePipelineState(pipelines.gdnConv1DSiLU)
                 enc.setBuffer(arena.qkvz, offset: 0, index: 0)
                 enc.setBuffer(wBuf, offset: L.gdnConvW, index: 1)
-                enc.setBuffer(arena.convStates, offset: convOff, index: 2)
+                enc.setBuffer(convBuf, offset: convOff, index: 2)
                 enc.setBuffer(arena.qkvAct, offset: 0, index: 3)
                 enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 4)
                 enc.dispatchThreads(MTLSize(width: 8192, height: S, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-                if useCache {
+                if gdnCacheMode == 1 {
                     enc.setComputePipelineState(pipelines.gdnUpdateConvState)
                     enc.setBuffer(arena.qkvz, offset: 0, index: 0)
-                    enc.setBuffer(arena.convStates, offset: convOff, index: 1)
+                    enc.setBuffer(convBuf, offset: convOff, index: 1)
                     enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 2)
                     enc.dispatchThreads(MTLSize(width: 8192, height: 1, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -520,12 +531,12 @@ public final class H2OMetalDecider: @unchecked Sendable {
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                 // Delta-rule recurrence: S=1 decode fast path vs Chunked WY C=64 prefill!
-                if S == 1 && useCache {
+                if S == 1 && gdnCacheMode == 1 {
                     enc.setComputePipelineState(pipelines.gdnStepDecode)
                     enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
                     enc.setBuffer(arena.gdnG, offset: 0, index: 1)
                     enc.setBuffer(arena.gdnBeta, offset: 0, index: 2)
-                    enc.setBuffer(arena.recStates, offset: recOff, index: 3)
+                    enc.setBuffer(recBuf, offset: recOff, index: 3)
                     enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 4)
                     enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -548,7 +559,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
                     enc.setBuffer(arena.gdnW, offset: 0, index: 2)
                     enc.setBuffer(arena.gdnU, offset: 0, index: 3)
                     enc.setBuffer(arena.gdnQK, offset: 0, index: 4)
-                    enc.setBuffer(arena.recStates, offset: recOff, index: 5)
+                    enc.setBuffer(recBuf, offset: recOff, index: 5)
                     enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 6)
                     enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
                     enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
@@ -868,6 +879,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
         let pos = (0..<ids.count).map { session.nextPosStart + $0 }
         let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pos, posH: pos, posW: pos)
 
+        // Only restore the compact `prefixLen` KV slices (ZERO 50 MB GDN blit: GDN reads session directly with useCache=2!)
         let cb = queue.makeCommandBuffer()!
         let kvHeadBytes = session.prefixLen * 256 * 2
         let headStride = arena.boxCtx * 256 * 2
@@ -881,8 +893,6 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 blit.copy(from: session.vCache, sourceOffset: srcOff, to: arena.vCache, destinationOffset: dstOff, size: kvHeadBytes)
             }
         }
-        blit.copy(from: session.convStates, sourceOffset: 0, to: arena.convStates, destinationOffset: 0, size: arena.convStates.length)
-        blit.copy(from: session.recStates, sourceOffset: 0, to: arena.recStates, destinationOffset: 0, size: arena.recStates.length)
         blit.endEncoding()
 
         encodeBackboneForward(
@@ -895,7 +905,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
             useCache: true,
             cacheOffset: session.prefixLen,
             computeReadout: true,
-            pruneLastLayer: true
+            pruneLastLayer: true,
+            readOnlyGdnSession: session
         )
         cb.commit()
         cb.waitUntilCompleted()
@@ -1030,7 +1041,414 @@ public final class H2OMetalDecider: @unchecked Sendable {
         return BoxJSONGrammarFSM.parse(steps: steps, present: pYes)
     }
 
-    // MARK: - CPU-GPU Overlapped Batch Execution
+    // MARK: - True Packed Multi-Request Batching (Maximizes M4 Max Throughput!)
+
+    public struct PrefixQuestion: Sendable {
+        public let type: QuestionType
+        public let instructions: String
+        public let options: [OptionItem]
+        public let useCalibrator: Bool
+        public let applyIDK: Bool
+        public let applyFloor: Bool
+        public let trim: Bool
+
+        public init(
+            type: QuestionType, instructions: String, options: [OptionItem],
+            useCalibrator: Bool = true, applyIDK: Bool = false, applyFloor: Bool = true, trim: Bool = true
+        ) {
+            self.type = type; self.instructions = instructions; self.options = options
+            self.useCalibrator = useCalibrator; self.applyIDK = applyIDK; self.applyFloor = applyFloor; self.trim = trim
+        }
+    }
+
+    private func encodePackedBatchForward(
+        commandBuffer cb: MTLCommandBuffer,
+        seqs: [[Int]],
+        cosList: [[Float16]],
+        sinList: [[Float16]],
+        bidirectionalFlags: [Bool],
+        prefixSession: PrefixSession? = nil
+    ) {
+        let B = seqs.count
+        var offs = [Int]()
+        offs.reserveCapacity(B)
+        var T = 0
+        for s in seqs {
+            offs.append(T)
+            T += s.count
+        }
+        arena.ensureSeqCapacity(T)
+        arena.ensureBatchCapacity(B)
+
+        // Stage all B sequences contiguously into shared buffers
+        let idPtr = arena.inputIds.contents().bindMemory(to: Int32.self, capacity: T)
+        let mapPtr = arena.imgMap.contents().bindMemory(to: Int32.self, capacity: T)
+        let cosPtr = arena.ropeCos.contents().bindMemory(to: Float16.self, capacity: T * 64)
+        let sinPtr = arena.ropeSin.contents().bindMemory(to: Float16.self, capacity: T * 64)
+        for b in 0..<B {
+            let off = offs[b]
+            let ids = seqs[b]
+            for i in 0..<ids.count {
+                idPtr[off + i] = Int32(ids[i])
+                mapPtr[off + i] = -1
+            }
+            _ = cosList[b].withUnsafeBytes { memcpy(cosPtr.advanced(by: off * 64), $0.baseAddress!, $0.count) }
+            _ = sinList[b].withUnsafeBytes { memcpy(sinPtr.advanced(by: off * 64), $0.baseAddress!, $0.count) }
+        }
+
+        // For PrefixSession batching, restore compact KV cache ONCE for all B suffix questions (zero GDN blit!)
+        if let session = prefixSession {
+            let kvHeadBytes = session.prefixLen * 256 * 2
+            let headStride = arena.boxCtx * 256 * 2
+            let blit = cb.makeBlitCommandEncoder()!
+            for l in 0..<8 {
+                let lOff = l * arena.kLayerStride
+                for h in 0..<4 {
+                    let srcOff = (l * 4 + h) * kvHeadBytes
+                    let dstOff = lOff + h * headStride
+                    blit.copy(from: session.kCache, sourceOffset: srcOff, to: arena.kCache, destinationOffset: dstOff, size: kvHeadBytes)
+                    blit.copy(from: session.vCache, sourceOffset: srcOff, to: arena.vCache, destinationOffset: dstOff, size: kvHeadBytes)
+                }
+            }
+            blit.endEncoding()
+        }
+
+        let enc = cb.makeComputeCommandEncoder()!
+        let wBuf = store.buffer
+
+        // 1. Single batched Int8 embedding lookup over all T tokens
+        var ep = EmbedParams(S: UInt32(T), H: 2560)
+        enc.setComputePipelineState(pipelines.embedInt8Scatter)
+        enc.setBuffer(arena.inputIds, offset: 0, index: 0)
+        enc.setBuffer(wBuf, offset: embedQOff, index: 1)
+        enc.setBuffer(wBuf, offset: embedSOff, index: 2)
+        enc.setBuffer(arena.imgMap, offset: 0, index: 3)
+        enc.setBuffer(arena.multiImgConcat, offset: 0, index: 4)
+        enc.setBuffer(arena.resid, offset: 0, index: 5)
+        enc.setBytes(&ep, length: MemoryLayout<EmbedParams>.stride, index: 6)
+        enc.dispatchThreads(MTLSize(width: 2560, height: T, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        let gdnCacheMode: UInt32 = (prefixSession != nil) ? 2 : 0
+        let convBuf = prefixSession?.convStates ?? arena.convStates
+        let recBuf = prefixSession?.recStates ?? arena.recStates
+        let prefixLen = prefixSession?.prefixLen ?? 0
+
+        // 2. 32 Hybrid Layers: ALL linear projections run as ONE packed [T, H] GEMM at peak ~13.3 TFLOPS!
+        for L in layers {
+            // Input RMSNorm (+ per-item Y_FR tap at layers 10, 16, 21, 26)
+            if L.tapIdx >= 0 {
+                for b in 0..<B {
+                    let sb = seqs[b].count
+                    let byteOff = offs[b] * 2560 * 2
+                    encodeRMSNorm(
+                        enc,
+                        resid: arena.resid, rOff: byteOff,
+                        delta: arena.mlpOut, dOff: byteOff,
+                        normOff: L.inputNorm,
+                        out: arena.normed, oOff: byteOff,
+                        auxOff: b * 4 * 2560 * 2,
+                        S: sb, addDelta: L.index > 0, tapIndex: L.tapIdx, lastTokenOnly: false
+                    )
+                }
+            } else {
+                encodeRMSNorm(
+                    enc,
+                    resid: arena.resid, delta: arena.mlpOut,
+                    normOff: L.inputNorm, out: arena.normed,
+                    S: T, addDelta: L.index > 0, tapIndex: -1, lastTokenOnly: false
+                )
+            }
+
+            let isLastLayer = (L.index == 31)
+            let postM = isLastLayer ? B : T
+
+            if L.isGDN {
+                encodeLinear(enc, A: arena.normed, w: L.gdnQkvz!, resid: arena.qkvz, out: arena.qkvz,
+                             M: T, N: 12288, K: 2560)
+
+                var abP = QmmParams(M: UInt32(T), N: 64, K: 2560, addResidual: 0)
+                enc.setComputePipelineState(pipelines.gemmFP16NarrowMPP)
+                enc.setBuffer(arena.normed, offset: 0, index: 0)
+                enc.setBuffer(wBuf, offset: L.gdnAB, index: 1)
+                enc.setBuffer(arena.ab, offset: 0, index: 2)
+                enc.setBytes(&abP, length: MemoryLayout<QmmParams>.stride, index: 3)
+                enc.dispatchThreadgroups(MTLSize(width: 4, height: (T + 15) / 16, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+
+                let convOff = L.cacheIdx * arena.convLayerStride
+                let recOff = L.cacheIdx * arena.recLayerStride
+
+                // Isolated per-sequence causal conv1d
+                for b in 0..<B {
+                    let sb = seqs[b].count
+                    var gp = GdnParams(S: UInt32(sb), useCache: gdnCacheMode)
+                    enc.setComputePipelineState(pipelines.gdnConv1DSiLU)
+                    enc.setBuffer(arena.qkvz, offset: offs[b] * 12288 * 2, index: 0)
+                    enc.setBuffer(wBuf, offset: L.gdnConvW, index: 1)
+                    enc.setBuffer(convBuf, offset: convOff, index: 2)
+                    enc.setBuffer(arena.qkvAct, offset: offs[b] * 8192 * 4, index: 3)
+                    enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 4)
+                    enc.dispatchThreads(MTLSize(width: 8192, height: sb, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+
+                // Pointwise L2-norm + gates across ALL T tokens in one dispatch!
+                var gpAll = GdnParams(S: UInt32(T), useCache: gdnCacheMode)
+                enc.setComputePipelineState(pipelines.gdnL2NormAndGates)
+                enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
+                enc.setBuffer(arena.ab, offset: 0, index: 1)
+                enc.setBuffer(wBuf, offset: L.gdnNegExpA, index: 2)
+                enc.setBuffer(wBuf, offset: L.gdnDtBias, index: 3)
+                enc.setBuffer(arena.gdnG, offset: 0, index: 4)
+                enc.setBuffer(arena.gdnBeta, offset: 0, index: 5)
+                enc.setBytes(&gpAll, length: MemoryLayout<GdnParams>.stride, index: 6)
+                enc.dispatchThreadgroups(MTLSize(width: 33, height: T, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                // Isolated per-sequence Chunked WY + Recurrence (reusing gdnQK @ 0!)
+                for b in 0..<B {
+                    let sb = seqs[b].count
+                    let ob = offs[b]
+                    var gp = GdnParams(S: UInt32(sb), useCache: gdnCacheMode)
+
+                    enc.setComputePipelineState(pipelines.gdnChunkWYPrepare)
+                    enc.setBuffer(arena.qkvAct, offset: ob * 8192 * 4, index: 0)
+                    enc.setBuffer(arena.gdnG, offset: ob * 32 * 4, index: 1)
+                    enc.setBuffer(arena.gdnBeta, offset: ob * 32 * 4, index: 2)
+                    enc.setBuffer(arena.gdnGCum, offset: ob * 32 * 4, index: 3)
+                    enc.setBuffer(arena.gdnW, offset: ob * 4096 * 4, index: 4)
+                    enc.setBuffer(arena.gdnU, offset: ob * 4096 * 4, index: 5)
+                    enc.setBuffer(arena.gdnQK, offset: 0, index: 6)
+                    enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
+                    enc.dispatchThreadgroups(MTLSize(width: Int(gp.numChunks), height: 32, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                    enc.setComputePipelineState(pipelines.gdnChunkRecurrence)
+                    enc.setBuffer(arena.qkvAct, offset: ob * 8192 * 4, index: 0)
+                    enc.setBuffer(arena.gdnGCum, offset: ob * 32 * 4, index: 1)
+                    enc.setBuffer(arena.gdnW, offset: ob * 4096 * 4, index: 2)
+                    enc.setBuffer(arena.gdnU, offset: ob * 4096 * 4, index: 3)
+                    enc.setBuffer(arena.gdnQK, offset: 0, index: 4)
+                    enc.setBuffer(recBuf, offset: recOff, index: 5)
+                    enc.setBuffer(arena.gdnCoreOut, offset: ob * 4096 * 4, index: 6)
+                    enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
+                    enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+
+                // Pointwise gated RMSNorm across ALL T tokens!
+                enc.setComputePipelineState(pipelines.gdnGatedRMSNorm)
+                enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 0)
+                enc.setBuffer(arena.qkvz, offset: 0, index: 1)
+                enc.setBuffer(wBuf, offset: L.gdnNorm, index: 2)
+                enc.setBuffer(arena.attnOut, offset: 0, index: 3)
+                enc.setBytes(&gpAll, length: MemoryLayout<GdnParams>.stride, index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: 32, height: T, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                encodeLinear(enc, A: arena.attnOut, w: L.gdnOut!, resid: arena.blockDelta, out: arena.blockDelta,
+                             M: T, N: 2560, K: 4096)
+            } else {
+                // Full Attention (layers 3, 7, 11, 15, 19, 23, 27, 31)
+                encodeLinear(enc, A: arena.normed, w: L.attnQgkv!, resid: arena.qkvz, out: arena.qkvz,
+                             M: T, N: 10240, K: 2560)
+
+                let useKVCache = (prefixSession != nil)
+                let kBuf = useKVCache ? arena.kCache : arena.attnKScratch
+                let vBuf = useKVCache ? arena.vCache : arena.attnVScratch
+                let kvOff = useKVCache ? (L.cacheIdx * arena.kLayerStride) : 0
+
+                for b in 0..<B {
+                    let sb = seqs[b].count
+                    let ob = offs[b]
+                    let kvLen = useKVCache ? (prefixLen + sb) : sb
+                    let kvStride = useKVCache ? arena.boxCtx : sb
+                    var ap = AttnParams(
+                        S: UInt32(sb), kvLen: UInt32(kvLen), kvStride: UInt32(kvStride),
+                        cacheOffset: UInt32(prefixLen),
+                        isBidirectional: (!useKVCache && bidirectionalFlags[b]) ? 1 : 0,
+                        lastTokenOnly: isLastLayer ? 1 : 0,
+                        rmsEps: rmsEps
+                    )
+                    enc.setComputePipelineState(pipelines.attnQKNormMRoPEScatter)
+                    enc.setBuffer(arena.qkvz, offset: ob * 10240 * 2, index: 0)
+                    enc.setBuffer(wBuf, offset: L.attnQNorm, index: 1)
+                    enc.setBuffer(wBuf, offset: L.attnKNorm, index: 2)
+                    enc.setBuffer(arena.ropeCos, offset: ob * 64 * 2, index: 3)
+                    enc.setBuffer(arena.ropeSin, offset: ob * 64 * 2, index: 4)
+                    enc.setBuffer(arena.attnQ, offset: 0, index: 5)
+                    enc.setBuffer(arena.attnGate, offset: 0, index: 6)
+                    enc.setBuffer(kBuf, offset: kvOff, index: 7)
+                    enc.setBuffer(vBuf, offset: kvOff, index: 8)
+                    enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 9)
+                    enc.dispatchThreadgroups(MTLSize(width: 20, height: sb, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                    if isLastLayer {
+                        // Layer-31 batch pruning: emit ONLY each sequence's final token into attnOut[b]!
+                        enc.setComputePipelineState(pipelines.flashAttnDecodeGQA)
+                        enc.setBuffer(arena.attnQ, offset: 0, index: 0)
+                        enc.setBuffer(arena.attnGate, offset: 0, index: 1)
+                        enc.setBuffer(kBuf, offset: kvOff, index: 2)
+                        enc.setBuffer(vBuf, offset: kvOff, index: 3)
+                        enc.setBuffer(arena.attnOut, offset: b * 4096 * 2, index: 4)
+                        enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
+                        enc.dispatchThreadgroups(MTLSize(width: 16, height: 1, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    } else {
+                        enc.setComputePipelineState(pipelines.flashAttn2Backbone)
+                        enc.setBuffer(arena.attnQ, offset: 0, index: 0)
+                        enc.setBuffer(arena.attnGate, offset: 0, index: 1)
+                        enc.setBuffer(kBuf, offset: kvOff, index: 2)
+                        enc.setBuffer(vBuf, offset: kvOff, index: 3)
+                        enc.setBuffer(arena.attnOut, offset: ob * 4096 * 2, index: 4)
+                        enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
+                        enc.dispatchThreadgroups(MTLSize(width: (sb + 31) / 32, height: 16, depth: 1),
+                                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                    }
+                }
+
+                encodeLinear(enc, A: arena.attnOut, w: L.attnO!, resid: arena.blockDelta, out: arena.blockDelta,
+                             M: postM, N: 2560, K: 4096)
+            }
+
+            // Post-attention residual add + RMSNorm
+            if isLastLayer {
+                for b in 0..<B {
+                    let lastTok = offs[b] + seqs[b].count - 1
+                    encodeRMSNorm(
+                        enc,
+                        resid: arena.resid, rOff: lastTok * 2560 * 2,
+                        delta: arena.blockDelta, dOff: b * 2560 * 2,
+                        normOff: L.postAttnNorm,
+                        out: arena.normed, oOff: b * 2560 * 2,
+                        S: 1, addDelta: true, tapIndex: -1, lastTokenOnly: false
+                    )
+                }
+            } else {
+                encodeRMSNorm(
+                    enc,
+                    resid: arena.resid, delta: arena.blockDelta,
+                    normOff: L.postAttnNorm, out: arena.normed,
+                    S: T, addDelta: true, tapIndex: -1, lastTokenOnly: false
+                )
+            }
+
+            encodeSwiGLU(enc, A: arena.normed, gate: L.mlpGate, up: L.mlpUp, out: arena.mlpMid,
+                         M: postM, N: 9216, K: 2560)
+            encodeLinear(enc, A: arena.mlpMid, w: L.mlpDown, resid: arena.mlpOut, out: arena.mlpOut,
+                         M: postM, N: 2560, K: 9216)
+        }
+
+        // 3. Final RMSNorm (each item's pruned last token -> normed[b]) + single batched readout_lm_head [B, 288]
+        for b in 0..<B {
+            let lastTok = offs[b] + seqs[b].count - 1
+            encodeRMSNorm(
+                enc,
+                resid: arena.resid, rOff: lastTok * 2560 * 2,
+                delta: arena.mlpOut, dOff: b * 2560 * 2,
+                normOff: finalNormOff,
+                out: arena.normed, oOff: b * 2560 * 2,
+                S: 1, addDelta: true, tapIndex: -1, lastTokenOnly: false
+            )
+        }
+        var headP = QmmParams(M: UInt32(B), N: UInt32(readoutPaddedSize), K: 2560, addResidual: 1 /* OutFP32 */)
+        enc.setComputePipelineState(pipelines.qmvFP16)
+        enc.setBuffer(arena.normed, offset: 0, index: 0)
+        enc.setBuffer(wBuf, offset: readoutHeadOff, index: 1)
+        enc.setBuffer(arena.logitsFP32, offset: 0, index: 2)
+        enc.setBuffer(arena.ab, offset: 0, index: 3)
+        enc.setBytes(&headP, length: MemoryLayout<QmmParams>.stride, index: 4)
+        enc.dispatchThreadgroups(MTLSize(width: (readoutPaddedSize + 3) / 4, height: B, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc.endEncoding()
+    }
+
+    private func readBatchLogitsAndAux(batchIndex b: Int) -> (logits: [Float], aux: [Float16]) {
+        let lp = arena.logitsFP32.contents().bindMemory(to: Float.self, capacity: (b + 1) * readoutPaddedSize)
+            .advanced(by: b * readoutPaddedSize)
+        let logits = Array(UnsafeBufferPointer(start: lp, count: readoutVocabSize))
+        let ap = arena.auxResFP16.contents().bindMemory(to: Float16.self, capacity: (b + 1) * 4 * 2560)
+            .advanced(by: b * 4 * 2560)
+        let aux = Array(UnsafeBufferPointer(start: ap, count: 4 * 2560))
+        return (logits, aux)
+    }
+
+    /// Evaluate multiple follow-up questions against one cached `PrefixSession` in a SINGLE packed weight pass!
+    /// Hits ~40+ decisions/sec on M4 Max by sharing all 32 layers' weight reads across all questions.
+    public func decideWithPrefixBatch(
+        session: PrefixSession,
+        questions: [PrefixQuestion],
+        maxBatchTokens: Int = 1024
+    ) throws -> [DecideResult] {
+        guard !questions.isEmpty else { return [] }
+        let labels = serveConfig.wideLabels.map(\.label)
+
+        var allNames = [[String]]()
+        var allDescs = [[String]]()
+        var allIds = [[Int]]()
+        var allCos = [[Float16]]()
+        var allSin = [[Float16]]()
+        allNames.reserveCapacity(questions.count)
+        allDescs.reserveCapacity(questions.count)
+        allIds.reserveCapacity(questions.count)
+        allCos.reserveCapacity(questions.count)
+        allSin.reserveCapacity(questions.count)
+
+        for q in questions {
+            let names = q.options.map(\.name)
+            let descs = q.options.map(\.description)
+            let suffixUser = PromptContract.buildUserTurn(
+                stateText: "", instructions: q.instructions, optionDescriptions: descs,
+                wideLabels: labels, trim: q.trim, ask: serveConfig.ask
+            ).trimmingCharacters(in: .whitespacesAndNewlines)
+            let suffixText = "\(PromptContract.quoteControls(suffixUser))<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+            let (ids, _) = PromptContract.encodeMultimodalPrompt(chatText: suffixText, tokenizer: tokenizer, imageGridsTHW: [])
+            let pos = (0..<ids.count).map { session.nextPosStart + $0 }
+            let (c16, s16) = MRoPE.computeCosSinFloat16(posT: pos, posH: pos, posW: pos)
+            allNames.append(names); allDescs.append(descs); allIds.append(ids); allCos.append(c16); allSin.append(s16)
+        }
+
+        var results = [DecideResult]()
+        results.reserveCapacity(questions.count)
+        var cursor = 0
+        while cursor < questions.count {
+            var end = cursor
+            var tokSum = 0
+            while end < questions.count && (end == cursor || (tokSum + allIds[end].count <= maxBatchTokens && (end - cursor) < 16)) {
+                tokSum += allIds[end].count
+                end += 1
+            }
+            let sliceCount = end - cursor
+            let cb = queue.makeCommandBuffer()!
+            encodePackedBatchForward(
+                commandBuffer: cb,
+                seqs: Array(allIds[cursor..<end]),
+                cosList: Array(allCos[cursor..<end]),
+                sinList: Array(allSin[cursor..<end]),
+                bidirectionalFlags: [Bool](repeating: false, count: sliceCount),
+                prefixSession: session
+            )
+            cb.commit()
+            cb.waitUntilCompleted()
+            let avgMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 / Double(sliceCount)
+            for localIdx in 0..<sliceCount {
+                let gi = cursor + localIdx
+                let q = questions[gi]
+                var names = allNames[gi], descs = allDescs[gi]
+                let (logits, aux) = readBatchLogitsAndAux(batchIndex: localIdx)
+                results.append(formatDecision(
+                    qtype: q.type, names: &names, descs: &descs, logits: logits, aux: aux,
+                    seqLen: session.prefixLen + allIds[gi].count, isImage: session.isImage,
+                    visionMs: 0.0, backboneMs: avgMs,
+                    useCalibrator: q.useCalibrator, applyIDK: q.applyIDK, applyFloor: q.applyFloor
+                ))
+            }
+            cursor = end
+        }
+        return results
+    }
 
     public struct BatchRequest: Sendable {
         public let type: QuestionType
@@ -1052,12 +1470,11 @@ public final class H2OMetalDecider: @unchecked Sendable {
         }
     }
 
-    /// Execute a batch of decisions with CPU tokenization & M-RoPE precomputed in parallel across all
-    /// performance cores while the GPU executes sequentially with zero idle bubbles!
-    public func decideBatch(_ requests: [BatchRequest]) async throws -> [DecideResult] {
+    /// Execute a batch of decisions with parallel CPU tokenization + packed multi-request GPU weight sharing!
+    /// Contiguous text-only runs are packed into shared `[sum(S_b), H]` GEMM passes (~13+ TFLOPS) for max throughput.
+    public func decideBatch(_ requests: [BatchRequest], maxBatchTokens: Int = 1152) async throws -> [DecideResult] {
         guard !requests.isEmpty else { return [] }
-        // Parallel CPU tokenization + M-RoPE preparation for text-only items, or sequential vision + overlapped prep
-        let prepared = try await withThrowingTaskGroup(of: (Int, [Int], [Int], [String], [String]).self) { group in
+        let prepared = try await withThrowingTaskGroup(of: (Int, [Int], [Float16], [Float16], [String], [String]).self) { group in
             let labels = self.serveConfig.wideLabels.map(\.label)
             for (idx, req) in requests.enumerated() {
                 group.addTask {
@@ -1072,46 +1489,67 @@ public final class H2OMetalDecider: @unchecked Sendable {
                             system: self.serveConfig.systemOverride, userText: user, numImages: 0, quote: true
                         )
                         let (ids, mm) = PromptContract.encodeMultimodalPrompt(chatText: chat, tokenizer: self.tokenizer, imageGridsTHW: [])
-                        return (idx, ids, mm, names, descs)
+                        let (pT, pH, pW, _) = MRoPE.computePositions(mmTokenTypeIds: mm, imageGridsTHW: [])
+                        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
+                        return (idx, ids, cos16, sin16, names, descs)
                     }
-                    return (idx, [], [], names, descs)
+                    return (idx, [], [], [], names, descs)
                 }
             }
-            var arr = [(Int, [Int], [Int], [String], [String])]()
+            var arr = [(Int, [Int], [Float16], [Float16], [String], [String])]()
             for try await item in group { arr.append(item) }
             return arr.sorted { $0.0 < $1.0 }
         }
 
         var results = [DecideResult]()
         results.reserveCapacity(requests.count)
-        for (i, req) in requests.enumerated() {
-            if !req.images.isEmpty {
+        var cursor = 0
+        while cursor < requests.count {
+            if !requests[cursor].images.isEmpty {
+                let req = requests[cursor]
                 results.append(try decide(
                     type: req.type, stateText: req.stateText, instructions: req.instructions,
                     options: req.options, images: req.images, bidirectional: req.bidirectional,
                     applyIDK: req.applyIDK, preferHighRes: req.preferHighRes
                 ))
-            } else {
-                let (_, ids, mmTypes, rawNames, rawDescs) = prepared[i]
-                var names = rawNames, descs = rawDescs
-                let (pT, pH, pW, _) = MRoPE.computePositions(mmTokenTypeIds: mmTypes, imageGridsTHW: [])
-                let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
-                let cb = queue.makeCommandBuffer()!
-                encodeBackboneForward(
-                    commandBuffer: cb, inputIds: ids, encodedImages: [],
-                    cos16: cos16, sin16: sin16, bidirectional: req.bidirectional,
-                    useCache: false, cacheOffset: 0, computeReadout: true, pruneLastLayer: true
-                )
-                cb.commit()
-                await cb.completed()
-                let backboneMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0
-                let (logits, aux) = readLogitsAndAux()
+                cursor += 1
+                continue
+            }
+
+            // Collect contiguous text-only requests up to maxBatchTokens / 16 items
+            var end = cursor
+            var tokSum = 0
+            while end < requests.count && requests[end].images.isEmpty &&
+                  (end == cursor || (tokSum + prepared[end].1.count <= maxBatchTokens && (end - cursor) < 16)) {
+                tokSum += prepared[end].1.count
+                end += 1
+            }
+            let sliceCount = end - cursor
+            let seqs = (cursor..<end).map { prepared[$0].1 }
+            let cosList = (cursor..<end).map { prepared[$0].2 }
+            let sinList = (cursor..<end).map { prepared[$0].3 }
+            let biFlags = (cursor..<end).map { requests[$0].bidirectional }
+
+            let cb = queue.makeCommandBuffer()!
+            encodePackedBatchForward(
+                commandBuffer: cb, seqs: seqs, cosList: cosList, sinList: sinList,
+                bidirectionalFlags: biFlags, prefixSession: nil
+            )
+            cb.commit()
+            await cb.completed()
+            let avgMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 / Double(sliceCount)
+            for localIdx in 0..<sliceCount {
+                let gi = cursor + localIdx
+                let req = requests[gi]
+                var names = prepared[gi].4, descs = prepared[gi].5
+                let (logits, aux) = readBatchLogitsAndAux(batchIndex: localIdx)
                 results.append(formatDecision(
                     qtype: req.type, names: &names, descs: &descs, logits: logits, aux: aux,
-                    seqLen: ids.count, isImage: false, visionMs: 0, backboneMs: backboneMs,
+                    seqLen: seqs[localIdx].count, isImage: false, visionMs: 0, backboneMs: avgMs,
                     useCalibrator: true, applyIDK: req.applyIDK, applyFloor: true
                 ))
             }
+            cursor = end
         }
         return results
     }

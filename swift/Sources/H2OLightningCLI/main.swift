@@ -39,11 +39,15 @@ struct H2OLightningCLI {
 
     static func runMetal(cmd: String, args: [String]) async throws {
         let tInit = ContinuousClock.now
-        let modelDir = URL(fileURLWithPath: argValue("--model-dir", in: args) ?? "models/h2o-lightning-4b-v2.0.3")
-        let weightsURL = URL(fileURLWithPath: argValue("--weights", in: args) ?? "exports/metal/h2o_lightning_4b_q4q8.h2ometal")
         let highRes = args.contains("--high-res")
-
-        let decider = try H2OMetalDecider(modelDir: modelDir, weightsURL: weightsURL)
+        let decider: H2OMetalDecider
+        if let bundlePath = argValue("--bundle", in: args) {
+            decider = try H2OMetalDecider(bundleDir: URL(fileURLWithPath: bundlePath))
+        } else {
+            let modelDir = URL(fileURLWithPath: argValue("--model-dir", in: args) ?? "models/h2o-lightning-4b-v2.0.3")
+            let weightsURL = URL(fileURLWithPath: argValue("--weights", in: args) ?? "exports/metal/h2o_lightning_4b_q4q8.h2ometal")
+            decider = try H2OMetalDecider(modelDir: modelDir, weightsURL: weightsURL)
+        }
         let initMs = elapsedMs(since: tInit)
 
         if cmd == "probe" {
@@ -231,13 +235,21 @@ struct H2OLightningCLI {
             let box = try decider.localizeBox(instructions: "the blue Retry Payment button", image: im960)
             let boxWallMs = elapsedMs(since: tBox)
 
-            // Batched throughput (20 text decisions via decideBatch)
+            // Batched throughput: 20 packed text decisions via decideBatch + 8 packed PrefixSession questions
             let batchReqs = (0..<20).map { _ in
                 H2OMetalDecider.BatchRequest(type: .choice, stateText: stateText, instructions: "Which team owns this incident?", options: opts)
             }
             let tBatch = ContinuousClock.now
             _ = try await decider.decideBatch(batchReqs)
             let batchWallS = elapsedMs(since: tBatch) / 1000.0
+
+            let pQuestions = (0..<8).map { _ in
+                H2OMetalDecider.PrefixQuestion(type: .choice, instructions: "Which team owns this incident?", options: opts)
+            }
+            _ = try decider.decideWithPrefixBatch(session: session, questions: pQuestions)
+            let tPBatch = ContinuousClock.now
+            _ = try decider.decideWithPrefixBatch(session: session, questions: pQuestions)
+            let pBatchWallS = elapsedMs(since: tPBatch) / 1000.0
 
             let summary: [String: Any] = [
                 "backend": "metal",
@@ -248,9 +260,12 @@ struct H2OLightningCLI {
                 "text_warm_p50_ms": textMs[textMs.count / 2],
                 "text_warm_min_ms": textMs.first!,
                 "text_batch_20_decisions_per_sec": 20.0 / batchWallS,
+                "text_batch_20_ms_per_decision": (batchWallS * 1000.0) / 20.0,
                 "images": imgBench,
                 "prefix_session_setup_ms": session.prefixGpuMs,
                 "prefix_followup_p50_ms": prefixMs[prefixMs.count / 2],
+                "prefix_batch_8_decisions_per_sec": 8.0 / pBatchWallS,
+                "prefix_batch_8_ms_per_decision": (pBatchWallS * 1000.0) / 8.0,
                 "box_960x544_warm_wall_ms": boxWallMs,
                 "box_raw_text": box.rawText,
             ]

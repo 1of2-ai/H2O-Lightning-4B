@@ -5,6 +5,7 @@ import Metal
 public final class MetalScratchArena: @unchecked Sendable {
     public let device: MTLDevice
     public private(set) var maxSeq: Int
+    public private(set) var maxBatch: Int
     public let boxCtx: Int
 
     // Host-shared tiny I/O staging buffers
@@ -13,8 +14,8 @@ public final class MetalScratchArena: @unchecked Sendable {
     public private(set) var ropeCos: MTLBuffer
     public private(set) var ropeSin: MTLBuffer
     public var multiImgConcat: MTLBuffer
-    public let logitsFP32: MTLBuffer     // [288] float
-    public let auxResFP16: MTLBuffer     // [4 * 2560] half
+    public private(set) var logitsFP32: MTLBuffer     // [maxBatch * 288] float
+    public private(set) var auxResFP16: MTLBuffer     // [maxBatch * 4 * 2560] half
 
     // GPU-private per-forward-pass activation buffers (grown automatically if S > maxSeq)
     public private(set) var resid: MTLBuffer       // [S, 2560] half
@@ -50,9 +51,10 @@ public final class MetalScratchArena: @unchecked Sendable {
     public let convLayerStride: Int
     public let recLayerStride: Int
 
-    public init(device: MTLDevice, initialMaxSeq: Int = 4096, boxCtx: Int = 4096) {
+    public init(device: MTLDevice, initialMaxSeq: Int = 4096, boxCtx: Int = 4096, initialMaxBatch: Int = 32) {
         self.device = device
         self.maxSeq = initialMaxSeq
+        self.maxBatch = initialMaxBatch
         self.boxCtx = boxCtx
 
         func priv(_ bytes: Int) -> MTLBuffer {
@@ -68,8 +70,8 @@ public final class MetalScratchArena: @unchecked Sendable {
         self.ropeCos = shared(S * 64 * 2)
         self.ropeSin = shared(S * 64 * 2)
         self.multiImgConcat = shared(4 * 920 * 2560 * 2)
-        self.logitsFP32 = shared(288 * 4)
-        self.auxResFP16 = shared(4 * 2560 * 2)
+        self.logitsFP32 = shared(initialMaxBatch * 288 * 4)
+        self.auxResFP16 = shared(initialMaxBatch * 4 * 2560 * 2)
 
         self.resid = priv(S * 2560 * 2)
         self.normed = priv(S * 2560 * 2)
@@ -101,6 +103,14 @@ public final class MetalScratchArena: @unchecked Sendable {
         self.vCache = priv(8 * kLayerStride)
         self.convStates = priv(24 * convLayerStride)
         self.recStates = priv(24 * recLayerStride)
+    }
+
+    public func ensureBatchCapacity(_ needed: Int) {
+        guard needed > maxBatch else { return }
+        let B = max(needed, maxBatch * 2)
+        self.maxBatch = B
+        self.logitsFP32 = device.makeBuffer(length: B * 288 * 4, options: .storageModeShared)!
+        self.auxResFP16 = device.makeBuffer(length: B * 4 * 2560 * 2, options: .storageModeShared)!
     }
 
     public func ensureSeqCapacity(_ needed: Int) {

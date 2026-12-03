@@ -713,4 +713,76 @@ struct MetalKernelTests {
         #expect(maxDP < 5e-3, "PrefixSession raw_dp mismatch: \(maxDP)")
         #expect(maxRepeat == 0.0, "PrefixSession mutated across calls: \(maxRepeat)")
     }
+
+    // 10. Verify packed multi-request decideBatch & decideWithPrefixBatch match single-item decide!
+    @Test func packedBatchAndPrefixBatchParity() async throws {
+        let modelDir = Self.repoRoot.appendingPathComponent("models/h2o-lightning-4b-v2.0.3")
+        let weightsURL = Self.repoRoot.appendingPathComponent("exports/metal/h2o_lightning_4b_q4q8.h2ometal")
+        let decider = try H2OMetalDecider(modelDir: modelDir, weightsURL: weightsURL)
+
+        let opts1 = [
+            H2OMetalDecider.OptionItem(name: "payments", description: "Payments & checkout service"),
+            H2OMetalDecider.OptionItem(name: "web", description: "Marketing website"),
+            H2OMetalDecider.OptionItem(name: "support", description: "General customer FAQ"),
+        ]
+        let opts2 = [
+            H2OMetalDecider.OptionItem(name: "true", description: "the statement holds"),
+            H2OMetalDecider.OptionItem(name: "false", description: "it does not"),
+        ]
+
+        // Mixed-length + mixed-type + mixed-bidirectional batch!
+        let reqs: [H2OMetalDecider.BatchRequest] = [
+            .init(type: .choice, stateText: "Checkout returns HTTP 500 for every customer since 09:12 UTC after deploy #4821.",
+                  instructions: "Which team owns this incident?", options: opts1, bidirectional: true),
+            .init(type: .noul, stateText: "All regional health checks returned 200 OK for the last 6 hours.",
+                  instructions: "There is an active outage.", options: opts2, bidirectional: true),
+            .init(type: .choice, stateText: "Customer asks where to download their 2025 PDF invoice from the billing portal.",
+                  instructions: "Which team owns this inquiry?", options: opts1, bidirectional: false),
+        ]
+
+        var singleResults = [H2OMetalDecider.DecideResult]()
+        for r in reqs {
+            singleResults.append(try decider.decide(
+                type: r.type, stateText: r.stateText, instructions: r.instructions,
+                options: r.options, bidirectional: r.bidirectional, useCalibrator: true
+            ))
+        }
+        let batchResults = try await decider.decideBatch(reqs)
+        #expect(batchResults.count == singleResults.count)
+        var maxBatchDP = 0.0
+        for (s, b) in zip(singleResults, batchResults) {
+            #expect(s.choice == b.choice)
+            for (p1, p2) in zip(s.rawProbsT1, b.rawProbsT1) {
+                maxBatchDP = max(maxBatchDP, abs(p1 - p2))
+            }
+        }
+
+        // Packed PrefixSession batch (3 distinct questions sharing one prefix!)
+        let sharedState = "Order #94821: 3x Mechanical Keyboard ($129 each), Express 2-Day, Delivered Oct 14, Refund requested Oct 16 citing broken spacebar."
+        let session = try decider.makePrefixSession(stateText: sharedState)
+        let pqs: [H2OMetalDecider.PrefixQuestion] = [
+            .init(type: .choice, instructions: "Should this refund be approved under a 30-day defective policy?",
+                  options: [
+                    .init(name: "approve", description: "Approve refund"),
+                    .init(name: "deny", description: "Deny refund"),
+                  ]),
+            .init(type: .noul, instructions: "The order total before tax exceeded $300.", options: opts2),
+            .init(type: .noul, instructions: "The customer requested a refund more than 30 days after delivery.", options: opts2),
+        ]
+        let singleP = try pqs.map { q in
+            try decider.decideWithPrefix(session: session, type: q.type, instructions: q.instructions, options: q.options)
+        }
+        let batchP = try decider.decideWithPrefixBatch(session: session, questions: pqs)
+        var maxPrefixBatchDP = 0.0
+        for (s, b) in zip(singleP, batchP) {
+            #expect(s.choice == b.choice)
+            for (p1, p2) in zip(s.rawProbsT1, b.rawProbsT1) {
+                maxPrefixBatchDP = max(maxPrefixBatchDP, abs(p1 - p2))
+            }
+        }
+        print(String(format: "[M4] Packed Batch parity: decideBatch maxDP=%.2e | prefixBatch maxDP=%.2e",
+                     maxBatchDP, maxPrefixBatchDP))
+        #expect(maxBatchDP < 5e-3, "Packed decideBatch mismatch: \(maxBatchDP)")
+        #expect(maxPrefixBatchDP < 5e-3, "Packed decideWithPrefixBatch mismatch: \(maxPrefixBatchDP)")
+    }
 }

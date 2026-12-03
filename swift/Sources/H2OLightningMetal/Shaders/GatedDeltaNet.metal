@@ -593,7 +593,7 @@ kernel void gdn_chunk_recurrence(
 
     // 100% register-resident recurrent state slice S[128][8] per SIMD-group (16 x 8x8 FP32!)
     simdgroup_matrix<float, 8, 8> sAcc[16];
-    if (p.useCache != 0) {
+    if (p.useCache != 0u) {
         const uint rsBase = vh * (128u * 128u) + v0 + vSg;
         #pragma clang loop unroll(full)
         for (uint kb = 0; kb < 16u; ++kb) {
@@ -616,7 +616,7 @@ kernel void gdn_chunk_recurrence(
         const uint t0 = c * 64u;
         const int len = (int)min(64u, p.S - t0);
         const bool stateIsZero = (c == 0u && p.useCache == 0u);
-        const bool needStateUpdate = (p.useCache != 0u) || (c + 1u < p.numChunks);
+        const bool needStateUpdate = (p.useCache == 1u) || (c + 1u < p.numChunks);
 
         if ((int)tid < len) {
             gc_sh[tid] = g_cum[(t0 + tid) * 32u + vh];
@@ -809,7 +809,7 @@ kernel void gdn_chunk_recurrence(
         }
     }
 
-    if (p.useCache != 0) {
+    if (p.useCache == 1u) {
         const uint rsBase = vh * (128u * 128u) + v0 + vSg;
         #pragma clang loop unroll(full)
         for (uint kb = 0; kb < 16u; ++kb) {
