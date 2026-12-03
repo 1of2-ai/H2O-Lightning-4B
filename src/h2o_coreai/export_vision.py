@@ -128,18 +128,17 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", default="models/h2o-lightning-4b-v2.0.3")
     ap.add_argument("--out-dir", default="exports/vision")
-    ap.add_argument("--buckets", default="s448,l960x544,p544x960,s896")
-    ap.add_argument("--aot-mac", action="store_true")
-    ap.add_argument("--aot-ios", default="")
+    ap.add_argument(
+        "--buckets",
+        default="s448,l960x544,p544x960,s896,l1280x736,p736x1280",
+    )
+    ap.add_argument("--aot-mac", default="", help="Optional macOS arch to AOT-compile (e.g. h16c); omit for portable .aimodel")
     args = ap.parse_args()
 
     bnames = [x.strip() for x in args.buckets.split(",") if x.strip()]
     aimodel = export_vision_aimodel(args.model_dir, args.out_dir, bucket_names=bnames)
     if args.aot_mac:
-        compile_vision_aot(aimodel, Path(args.out_dir) / "aot_mac", "macOS", "h16c")
-    if args.aot_ios:
-        for arch in [x.strip() for x in args.aot_ios.split(",") if x.strip()]:
-            compile_vision_aot(aimodel, Path(args.out_dir) / f"aot_ios_{arch}", "iOS", arch)
+        compile_vision_aot(aimodel, Path(args.out_dir) / f"aot_mac_{args.aot_mac}", "macOS", args.aot_mac)
 
 
 if __name__ == "__main__":

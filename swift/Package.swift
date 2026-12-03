@@ -6,7 +6,6 @@ let package = Package(
     name: "H2OLightningCoreAI",
     platforms: [
         .macOS("27.0"),
-        .iOS("27.0"),
     ],
     products: [
         .library(

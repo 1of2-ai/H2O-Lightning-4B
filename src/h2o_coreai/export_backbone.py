@@ -1,6 +1,6 @@
-"""Production Core AI Dynamic Backbone Exporter for H2O-Lightning-4B v2.0.3.
+"""Production Core AI Dynamic Backbone Exporter for H2O-Lightning-4B v2.0.3 (macOS 27.2+).
 
-Exports a single unified `.aimodel` bundle (for BOTH iOS 27.2+ and macOS 27.2+ GPU) containing
+Exports a single portable `.aimodel` bundle (for Apple Silicon macOS 27.2+ GPU) containing
 3 weight-shared dynamic-shape entrypoints:
   1. `embed(input_ids [1, S]) -> inputs_embeds [1, S, 2560]` (per-row symmetric int8 or FP16)
   2. `decide(inputs_embeds [1, S, 2560], rope_cos [1, S, 64], rope_sin [1, S, 64], attn_mask [1, 1, S, S])`
@@ -115,7 +115,7 @@ def build_dynamic_ai_program(
     model: H2ODynamicBackbone,
     *,
     max_decide_seq: int = 16384,
-    box_ctx: int = 2048,
+    box_ctx: int = 4096,
     include_box: bool = True,
     dtype: torch.dtype = torch.float16,
 ) -> AIProgram:
@@ -272,12 +272,12 @@ def main() -> None:
     ap.add_argument("--config", default="configs/dynamic_q4_km_attn6.yaml")
     ap.add_argument("--no-quant", action="store_true")
     ap.add_argument("--emb-fp16", action="store_true")
-    ap.add_argument("--name", default="h2o_lightning_4b_backbone_q4km")
+    ap.add_argument("--name", default="h2o_lightning_4b_backbone_q4km_attn6")
     ap.add_argument("--out-dir", default="exports/backbone")
     ap.add_argument("--max-decide-seq", type=int, default=16384)
-    ap.add_argument("--box-ctx", type=int, default=2048)
+    ap.add_argument("--box-ctx", type=int, default=4096)
     ap.add_argument("--no-box", action="store_true")
-    ap.add_argument("--compile", default="", help="Comma-separated platform:arch:compute specs, e.g. macOS:h16c:gpu,iOS:h16p:gpu")
+    ap.add_argument("--compile", default="", help="Optional comma-separated macOS:arch:compute specs, e.g. macOS:h16c:gpu")
     args = ap.parse_args()
 
     model_dir = ROOT / args.model_dir

@@ -1,6 +1,6 @@
-"""Unified Dynamic-Shape Core AI Backbone for H2O-Lightning-4B v2.0.3 (iOS 27.2+ & macOS 27.2+).
+"""Unified Dynamic-Shape Core AI Backbone for H2O-Lightning-4B v2.0.3 (macOS 27.2+ Apple Silicon GPU).
 
-Architecture (verified zero-duplication on iOS h16p/h19p GPU and macOS h16c GPU):
+Architecture (zero-duplication across `embed`, `decide`, and `box_step`):
   - `nn.Linear` projections (supports native `UInt4` + `UInt6` + `UInt8` k-means LUTs in MPSGraph)
   - Apple's native fused `GatedDeltaUpdate()` composite op (FP32 internal delta-rule recurrence!)
   - Apple's native `RMSNormPlusOne` & `RMSNormGated` composite ops (FP32 variance, zero FP16 overflow!)
@@ -94,7 +94,7 @@ class DynamicEmbedder(nn.Module):
 
 
 class DynamicMLP(nn.Module):
-    """Unfused SwiGLU MLP so `q4_km_mix6` can target `mlp.down_proj` at 6-bit independently."""
+    """Unfused SwiGLU MLP so `q4_km_attn6` can target `mlp.down_proj` at 6-bit independently."""
 
     def __init__(self, hidden_size: int, intermediate_size: int) -> None:
         super().__init__()
@@ -477,7 +477,7 @@ class H2ODynamicBackbone(nn.Module):
     def box_step_entrypoint(self) -> nn.Module:
         return _BoxStepEntrypoint(self.core)
 
-    def cache_shapes(self, box_ctx: int = 2048) -> dict[str, tuple[int, ...]]:
+    def cache_shapes(self, box_ctx: int = 4096) -> dict[str, tuple[int, ...]]:
         cfg = self.config
         n_attn = cfg.layer_types.count("full_attention")
         n_delta = cfg.layer_types.count("linear_attention")
