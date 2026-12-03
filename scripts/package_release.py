@@ -1,4 +1,4 @@
-"""Assemble final macOS shipping bundles under `exports/release/`:
+"""Assemble final macOS shipping bundles under `exports/release/` (or a custom staging dir):
   1. `H2O-Lightning-4B-Metal-v2.0.3/`         — Primary bare-metal Metal 4 / MPP bundle (macOS 26.2+,
      4.075 GiB `affine_q4_q8_g32` zero-copy `mmap` `.h2ometal` + verbatim H2O assets + receipts + SHA256SUMS).
   2. `H2O-Lightning-4B-Metal-Compact-v2.0.3/` — Compact 8 GB-friendly Metal 4 / MPP bundle (macOS 26.2+,
@@ -11,10 +11,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM_REPO = "h2oai/h2o-lightning-4b"
+UPSTREAM_REVISION = "6caf07cd88248400333048bf02f91953c0b453f9"
+UPSTREAM_VERSION = "v2.0.3"
 
 VERBATIM_H2O_FILES = (
     "serve_config.json",
@@ -22,7 +26,10 @@ VERBATIM_H2O_FILES = (
     "calhead_4b_yfr.json",
     "calhead_4b_yfr.npz",
     "LICENSE",
-    "NOTICE",
+    "LICENSE-APACHE-2.0",
+    "LICENSE-cygnet",
+    "LICENSE-flexdm",
+    "LICENSE-wcole3",
 )
 
 
@@ -40,18 +47,84 @@ def dir_size(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-def copy_verbatim_h2o(model_dir: Path, dst: Path) -> None:
+def link_or_copy_file(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def materialize_tree(src: Path, dst: Path) -> None:
+    if src.is_file():
+        link_or_copy_file(src, dst)
+        return
+    dst.mkdir(parents=True, exist_ok=True)
+    for inner in sorted(src.rglob("*")):
+        rel = inner.relative_to(src)
+        target = dst / rel
+        if inner.is_dir():
+            target.mkdir(parents=True, exist_ok=True)
+        elif inner.is_file():
+            link_or_copy_file(inner, target)
+
+
+def copy_verbatim_h2o(model_dir: Path, dst: Path, derivative_notice_header: str) -> None:
     for fname in VERBATIM_H2O_FILES:
         src = model_dir / fname
-        if src.exists():
-            shutil.copy2(src, dst / fname)
+        if not src.exists():
+            raise FileNotFoundError(f"Missing required upstream file: {src}")
+        shutil.copy2(src, dst / fname)
     shutil.copytree(model_dir / "tokenizer", dst / "tokenizer")
 
+    upstream_notice = (model_dir / "NOTICE").read_text(encoding="utf-8")
+    combined_notice = (
+        derivative_notice_header.rstrip()
+        + "\n\n"
+        + "=" * 72
+        + "\nUpstream NOTICE (h2oai/h2o-lightning-4b, verbatim):\n"
+        + "=" * 72
+        + "\n\n"
+        + upstream_notice
+    )
+    (dst / "NOTICE").write_text(combined_notice, encoding="utf-8")
 
-def package_metal(model_dir: Path, compact: bool = False) -> None:
+
+def write_sha256sums(bundle_dir: Path, symlink_extras: list[tuple[Path, str]] | None = None) -> int:
+    entries: list[tuple[str, str]] = []
+    for f in sorted(bundle_dir.rglob("*")):
+        if f.is_file() and not f.is_symlink() and f.name != "SHA256SUMS":
+            rel = f.relative_to(bundle_dir).as_posix()
+            entries.append((rel, sha256_file(f)))
+    if symlink_extras:
+        for real_path, rel_label in symlink_extras:
+            entries.append((rel_label, sha256_file(real_path)))
+    entries.sort(key=lambda x: x[0])
+    lines = [f"{digest}  {rel}" for rel, digest in entries]
+    (bundle_dir / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return len(lines)
+
+
+def copy_sanitized_receipt(src: Path, dst: Path) -> None:
+    if src.name == "gate_vision_g1.json":
+        data = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(data.get("asset"), str):
+            data["asset"] = f"assets/{Path(data['asset']).name}"
+        dst.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    else:
+        shutil.copy2(src, dst)
+
+
+def package_metal(
+    model_dir: Path,
+    compact: bool = False,
+    out_dir: Path | None = None,
+    materialize: bool = False,
+) -> Path:
+    base_out = out_dir or (ROOT / "exports/release")
     if compact:
         weights_src = ROOT / "exports/metal/h2o_lightning_4b_q4_compact.h2ometal"
-        rel = ROOT / "exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3"
+        rel = base_out / ("h2o-lightning-4b-metal-q4" if out_dir else "H2O-Lightning-4B-Metal-Compact-v2.0.3")
         bundle_name = "H2O-Lightning-4B-Metal-Compact"
         receipt_files = (
             "receipts/gate_metal_vision_g1.json",
@@ -62,9 +135,21 @@ def package_metal(model_dir: Path, compact: bool = False) -> None:
             "affine_q4_all_g32 (13x int8_g32 boundary layers 0 & 31, 187x uint4_g32 interior GDN/Full-Attn/MLP, "
             "49x FP16, per-row int8 embeddings, exact 283-row readout_lm_head; ~2.17 GiB active backbone for 8 GB+ Macs)"
         )
+        notice_header = (
+            f"H2O-Lightning-4B Compact (Metal 4 / MPP, affine_q4_all_g32)\n"
+            f"Copyright 2026. Licensed under the Apache License, Version 2.0.\n\n"
+            f"Converted from {UPSTREAM_REPO} ({UPSTREAM_VERSION}, revision {UPSTREAM_REVISION})\n"
+            f"by H2O.ai (Apache-2.0), a fine-tune of Qwen/Qwen3.5-4B (Apache-2.0).\n"
+            f"Weights in {weights_src.name} are requantized (13 boundary layer-0/31 projections in symmetric\n"
+            f"per-group-32 int8, 187 interior projections in asymmetric per-group-32 uint4, 49 projections in FP16,\n"
+            f"per-row int8 embeddings, FP16 vision tower) and re-laid out into the single-file H2OMETL1 archive\n"
+            f"for a native Swift + Metal 4 runtime. Tokenizer, serve_config.json, tokenizer_contract.json, and\n"
+            f"calhead_4b_yfr.{{json,npz}} are carried verbatim from upstream.\n\n"
+            f"Not an official H2O.ai, Qwen, or Apple release and not endorsed by those organizations."
+        )
     else:
         weights_src = ROOT / "exports/metal/h2o_lightning_4b_q4q8.h2ometal"
-        rel = ROOT / "exports/release/H2O-Lightning-4B-Metal-v2.0.3"
+        rel = base_out / ("h2o-lightning-4b-metal-q4q8" if out_dir else "H2O-Lightning-4B-Metal-v2.0.3")
         bundle_name = "H2O-Lightning-4B-Metal"
         receipt_files = (
             "receipts/gate_metal_vision_g1.json",
@@ -75,6 +160,18 @@ def package_metal(model_dir: Path, compact: bool = False) -> None:
             "affine_q4_q8_g32 (128x int8_g32, 72x uint4_g32, 49x FP16, per-row int8 embeddings, "
             "exact 283-row readout_lm_head; ~2.85 GiB active backbone)"
         )
+        notice_header = (
+            f"H2O-Lightning-4B Standard (Metal 4 / MPP, affine_q4_q8_g32)\n"
+            f"Copyright 2026. Licensed under the Apache License, Version 2.0.\n\n"
+            f"Converted from {UPSTREAM_REPO} ({UPSTREAM_VERSION}, revision {UPSTREAM_REVISION})\n"
+            f"by H2O.ai (Apache-2.0), a fine-tune of Qwen/Qwen3.5-4B (Apache-2.0).\n"
+            f"Weights in {weights_src.name} are requantized (128 attention, boundary MLP, and sensitive down_proj\n"
+            f"layers in symmetric per-group-32 int8, 72 interior MLP layers in asymmetric per-group-32 uint4,\n"
+            f"49 projections in FP16, per-row int8 embeddings, FP16 vision tower) and re-laid out into the\n"
+            f"single-file H2OMETL1 archive for a native Swift + Metal 4 runtime. Tokenizer, serve_config.json,\n"
+            f"tokenizer_contract.json, and calhead_4b_yfr.{{json,npz}} are carried verbatim from upstream.\n\n"
+            f"Not an official H2O.ai, Qwen, or Apple release and not endorsed by those organizations."
+        )
 
     if not weights_src.exists():
         raise FileNotFoundError(f"Missing Metal weights archive: {weights_src}")
@@ -83,23 +180,27 @@ def package_metal(model_dir: Path, compact: bool = False) -> None:
         shutil.rmtree(rel)
     rel.mkdir(parents=True)
 
-    copy_verbatim_h2o(model_dir, rel)
+    copy_verbatim_h2o(model_dir, rel, notice_header)
 
-    # Copy Metal receipts
     (rel / "receipts").mkdir()
     for rname in receipt_files:
         p = ROOT / rname
         if p.exists():
-            shutil.copy2(p, rel / "receipts" / p.name)
+            copy_sanitized_receipt(p, rel / "receipts" / p.name)
 
-    # Symlink the single zero-copy mmap payload directly at bundle root for H2OMetalDecider(bundleDir:)
-    (rel / weights_src.name).symlink_to(weights_src)
+    symlink_extras: list[tuple[Path, str]] = []
+    if materialize:
+        link_or_copy_file(weights_src, rel / weights_src.name)
+    else:
+        (rel / weights_src.name).symlink_to(weights_src)
+        symlink_extras.append((weights_src, weights_src.name))
     w_bytes = weights_src.stat().st_size
 
     descriptor = {
         "name": bundle_name,
-        "source_repo": "h2oai/H2O-Lightning-4B",
-        "source_version": "v2.0.3",
+        "source_repo": UPSTREAM_REPO,
+        "source_version": UPSTREAM_VERSION,
+        "source_revision": UPSTREAM_REVISION,
         "license": "Apache-2.0",
         "min_os": {"macOS": "26.2"},
         "engine": "H2OLightningMetal (Swift 6.4 + Metal 4.0 + MetalPerformancePrimitives, zero third-party deps)",
@@ -132,27 +233,40 @@ def package_metal(model_dir: Path, compact: bool = False) -> None:
         "total_bundle_gib": round(w_bytes / (1024**3), 3),
         "weights_file": weights_src.name,
     }
-    (rel / "descriptor.json").write_text(json.dumps(descriptor, indent=2) + "\n")
+    (rel / "descriptor.json").write_text(json.dumps(descriptor, indent=2) + "\n", encoding="utf-8")
 
-    lines = []
-    for f in sorted(rel.rglob("*")):
-        if f.is_file() and not f.is_symlink() and f.name != "SHA256SUMS":
-            lines.append(f"{sha256_file(f)}  {f.relative_to(rel)}")
-    lines.append(f"{sha256_file(weights_src)}  {weights_src.name}")
-    (rel / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+    n_hashes = write_sha256sums(rel, symlink_extras)
     print(
         f"Packaged {bundle_name} macOS release bundle at {rel} "
-        f"({descriptor['total_bundle_gib']} GiB single .h2ometal payload, {len(lines)} SHA256 entries)"
+        f"({descriptor['total_bundle_gib']} GiB single .h2ometal payload, {n_hashes} SHA256 entries, materialize={materialize})"
     )
+    return rel
 
 
-def package_coreai(model_dir: Path) -> None:
-    rel = ROOT / "exports/release/H2O-Lightning-4B-CoreAI-v2.0.3"
+def package_coreai(
+    model_dir: Path,
+    out_dir: Path | None = None,
+    materialize: bool = False,
+) -> Path:
+    base_out = out_dir or (ROOT / "exports/release")
+    rel = base_out / ("h2o-lightning-4b-coreai-q4km" if out_dir else "H2O-Lightning-4B-CoreAI-v2.0.3")
     if rel.exists():
         shutil.rmtree(rel)
     rel.mkdir(parents=True)
 
-    copy_verbatim_h2o(model_dir, rel)
+    notice_header = (
+        f"H2O-Lightning-4B Reference (Apple Core AI .aimodel, q4_km_attn6)\n"
+        f"Copyright 2026. Licensed under the Apache License, Version 2.0.\n\n"
+        f"Converted from {UPSTREAM_REPO} ({UPSTREAM_VERSION}, revision {UPSTREAM_REVISION})\n"
+        f"by H2O.ai (Apache-2.0), a fine-tune of Qwen/Qwen3.5-4B (Apache-2.0).\n"
+        f"Weights in assets/ are exported as universal Apple Core AI .aimodel bundles (128 projections in\n"
+        f"6-bit k-means, 72 interior MLP projections in 4-bit k-means, 49 projections in FP16, per-row int8\n"
+        f"embeddings, FP16/W32 6-bucket vision tower). Tokenizer, serve_config.json, tokenizer_contract.json,\n"
+        f"and calhead_4b_yfr.{{json,npz}} are carried verbatim from upstream.\n\n"
+        f"Not an official H2O.ai, Qwen, or Apple release and not endorsed by those organizations.\n"
+        f"Core AI: Apple; see its terms."
+    )
+    copy_verbatim_h2o(model_dir, rel, notice_header)
 
     (rel / "receipts").mkdir()
     for rname in (
@@ -162,7 +276,7 @@ def package_coreai(model_dir: Path) -> None:
     ):
         p = ROOT / rname
         if p.exists():
-            shutil.copy2(p, rel / "receipts" / p.name)
+            copy_sanitized_receipt(p, rel / "receipts" / p.name)
 
     backbone_meta = json.loads((ROOT / "exports/backbone/h2o_lightning_4b_backbone_q4km_attn6_metadata.json").read_text())
     vision_meta = json.loads((ROOT / "exports/vision/vision_metadata.json").read_text())
@@ -182,10 +296,17 @@ def package_coreai(model_dir: Path) -> None:
         backbone_aimodel.name: backbone_aimodel,
     }
     asset_inventory = []
+    symlink_extras: list[tuple[Path, str]] = []
     for name, src in asset_map.items():
         if not src.exists():
             raise FileNotFoundError(f"Missing portable model asset: {src}")
-        (assets_dir / name).symlink_to(src)
+        if materialize:
+            materialize_tree(src, assets_dir / name)
+        else:
+            (assets_dir / name).symlink_to(src)
+            for inner in sorted(src.rglob("*")):
+                if inner.is_file():
+                    symlink_extras.append((inner, f"assets/{name}/{inner.relative_to(src).as_posix()}"))
         sz = dir_size(src)
         asset_inventory.append({
             "name": name,
@@ -197,10 +318,11 @@ def package_coreai(model_dir: Path) -> None:
     total_bytes = sum(a["bytes"] for a in asset_inventory)
     descriptor = {
         "name": "H2O-Lightning-4B-CoreAI",
-        "source_repo": "h2oai/H2O-Lightning-4B",
-        "source_version": "v2.0.3",
+        "source_repo": UPSTREAM_REPO,
+        "source_version": UPSTREAM_VERSION,
+        "source_revision": UPSTREAM_REVISION,
         "license": "Apache-2.0",
-        "min_os": {"macOS": "27.2"},
+        "min_os": {"macOS": "27.0"},
         "hardware": "Apple Silicon Mac (universal portable .aimodel — specializes onto local GPU via Core AI)",
         "architecture": {
             "backbone": "Qwen3.5-4B hybrid (24x GatedDeltaNet + 8x Full-Attn), dynamic nn.Linear + native GatedDeltaUpdate",
@@ -216,34 +338,33 @@ def package_coreai(model_dir: Path) -> None:
         "total_bundle_gib": round(total_bytes / (1024**3), 3),
         "assets": asset_inventory,
     }
-    (rel / "descriptor.json").write_text(json.dumps(descriptor, indent=2) + "\n")
+    (rel / "descriptor.json").write_text(json.dumps(descriptor, indent=2) + "\n", encoding="utf-8")
 
-    lines = []
-    for f in sorted(rel.rglob("*")):
-        if f.is_file() and not f.is_symlink() and f.name != "SHA256SUMS":
-            lines.append(f"{sha256_file(f)}  {f.relative_to(rel)}")
-    for label, p in asset_map.items():
-        for inner in sorted(p.rglob("*")):
-            if inner.is_file():
-                lines.append(f"{sha256_file(inner)}  assets/{label}/{inner.relative_to(p)}")
-    (rel / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+    n_hashes = write_sha256sums(rel, symlink_extras)
     print(
         f"Packaged Core AI macOS release bundle at {rel} "
-        f"({descriptor['total_bundle_gib']} GiB across {len(asset_inventory)} universal .aimodel assets, {len(lines)} SHA256 entries)"
+        f"({descriptor['total_bundle_gib']} GiB across {len(asset_inventory)} universal .aimodel assets, {n_hashes} SHA256 entries, materialize={materialize})"
     )
+    return rel
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", choices=("metal", "metal-compact", "coreai", "all"), default="all")
+    ap.add_argument("--out-dir", type=Path, default=None, help="Optional staging output directory")
+    ap.add_argument(
+        "--materialize",
+        action="store_true",
+        help="Hardlink/copy large assets instead of symlinking (required for Hugging Face uploads)",
+    )
     args = ap.parse_args()
     model_dir = ROOT / "models" / "h2o-lightning-4b-v2.0.3"
     if args.target in ("metal", "all"):
-        package_metal(model_dir, compact=False)
+        package_metal(model_dir, compact=False, out_dir=args.out_dir, materialize=args.materialize)
     if args.target in ("metal-compact", "all"):
-        package_metal(model_dir, compact=True)
+        package_metal(model_dir, compact=True, out_dir=args.out_dir, materialize=args.materialize)
     if args.target in ("coreai", "all"):
-        package_coreai(model_dir)
+        package_coreai(model_dir, out_dir=args.out_dir, materialize=args.materialize)
 
 
 if __name__ == "__main__":
