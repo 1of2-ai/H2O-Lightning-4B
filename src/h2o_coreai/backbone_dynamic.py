@@ -30,9 +30,9 @@ from coreai_torch.composite_ops import GatedDeltaUpdate
 from safetensors.torch import load_file as load_safetensors
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 
-from coreai_models.primitives.macos.cache import DeltaNetCache, KVCache
+from coreai_models.primitives._ops import mutable_slice_update
+from coreai_models.primitives.macos.cache import DeltaNetCache
 from coreai_models.primitives.macos.rms_norm import RMSNormGated, RMSNormPlusOne
-from coreai_models.primitives.macos.sdpa import SDPA
 from h2o_coreai.calhead import RES_LAYERS
 from h2o_coreai.host import build_readout_vocab, load_h2o_tokenizer
 
@@ -133,7 +133,6 @@ class DynamicAttention(nn.Module):
 
         self.q_norm = RMSNormPlusOne(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = RMSNormPlusOne(self.head_dim, eps=config.rms_norm_eps)
-        self.causal_sdpa = SDPA(is_causal=True)
 
     def forward(
         self,
@@ -141,10 +140,10 @@ class DynamicAttention(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         *,
-        attn_mask: torch.Tensor | None = None,
-        kv_cache: KVCache | None = None,
-        cache_offset: int | None = None,
-        cache_seq_len: int | None = None,
+        attn_mask: torch.Tensor,
+        k_cache: torch.Tensor | None = None,
+        v_cache: torch.Tensor | None = None,
+        cache_offset: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, S, _ = x.shape
 
@@ -162,21 +161,34 @@ class DynamicAttention(nn.Module):
         q = _apply_partial_mrope(q, rope_cos, rope_sin, self.rotary_dim)
         k = _apply_partial_mrope(k, rope_cos, rope_sin, self.rotary_dim)
 
-        if kv_cache is not None:
-            assert cache_offset is not None and cache_seq_len is not None
-            k, v = kv_cache.update_and_fetch(
-                self.cache_layer_idx, cache_offset, k, v, seq_len=cache_seq_len, query_len=S
-            )
-            attn_out = self.causal_sdpa(query=q, key=k, value=v)
+        if k_cache is not None and v_cache is not None:
+            assert cache_offset is not None
+            dev = x.device
+            li = torch.tensor((self.cache_layer_idx,), dtype=torch.int32, device=dev)
+            li_end = torch.tensor((self.cache_layer_idx + 1,), dtype=torch.int32, device=dev)
+            z0 = torch.tensor((0,), dtype=torch.int32, device=dev)
+            b_idx = torch.cat([li, z0, z0, cache_offset, z0])
+            e_idx = torch.cat([
+                li_end,
+                torch.tensor((1,), dtype=torch.int32, device=dev),
+                torch.tensor((self.n_kv_heads,), dtype=torch.int32, device=dev),
+                cache_offset + S,
+                torch.tensor((self.head_dim,), dtype=torch.int32, device=dev),
+            ])
+            mutable_slice_update(k_cache, k.unsqueeze(0), b_idx, e_idx)
+            mutable_slice_update(v_cache, v.unsqueeze(0), b_idx, e_idx)
+            k_full = k_cache[self.cache_layer_idx]  # [1, n_kv_heads, box_ctx, head_dim]
+            v_full = v_cache[self.cache_layer_idx]
         else:
-            # Stateless decide path: arbitrary 4D mask [1, 1, S, S] (two-way zeros OR causal -inf)
-            if self.n_rep > 1:
-                k_rep = k.repeat_interleave(self.n_rep, dim=1)
-                v_rep = v.repeat_interleave(self.n_rep, dim=1)
-            else:
-                k_rep, v_rep = k, v
-            attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=attn_mask, is_causal=False)
+            k_full, v_full = k, v
 
+        if self.n_rep > 1:
+            k_rep = k_full.repeat_interleave(self.n_rep, dim=1)
+            v_rep = v_full.repeat_interleave(self.n_rep, dim=1)
+        else:
+            k_rep, v_rep = k_full, v_full
+
+        attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=attn_mask, is_causal=False)
         gated = attn_out * torch.sigmoid(gate)
         return self.o_proj(gated.transpose(1, 2).reshape(B, S, self.n_heads * self.head_dim))
 
@@ -294,11 +306,11 @@ class DynamicTransformerBlock(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         *,
-        attn_mask: torch.Tensor | None = None,
-        kv_cache: KVCache | None = None,
+        attn_mask: torch.Tensor,
+        k_cache: torch.Tensor | None = None,
+        v_cache: torch.Tensor | None = None,
         delta_cache: DeltaNetCache | None = None,
-        cache_offset: int | None = None,
-        cache_seq_len: int | None = None,
+        cache_offset: torch.Tensor | None = None,
     ) -> torch.Tensor:
         normed = self.input_layernorm(x)
         if self.layer_type == "linear_attention":
@@ -309,9 +321,9 @@ class DynamicTransformerBlock(nn.Module):
                 rope_cos,
                 rope_sin,
                 attn_mask=attn_mask,
-                kv_cache=kv_cache,
+                k_cache=k_cache,
+                v_cache=v_cache,
                 cache_offset=cache_offset,
-                cache_seq_len=cache_seq_len,
             )
         h = x + r
         return h + self.mlp(self.post_attention_layernorm(h))
@@ -335,20 +347,25 @@ class DynamicDecoderCore(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         attn_mask: torch.Tensor,
+        last_pos_selector: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Stateless dynamic-S forward (two-way OR causal via `attn_mask [1, 1, S, S]`).
 
+        `last_pos_selector [1, 1, S]` is a one-hot selector at `seq_len - 1`, allowing optional
+        host-side bucket padding (e.g. 256/768/1536/4096) with zero MPSGraph re-compiles!
+
         Returns:
-            readout_logits: [1, R] float32 at last prompt token
-            aux_residuals:  [4, 2560] float16 entering layers [10, 16, 21, 26] at last token
+            readout_logits: [1, R] float32 at `seq_len - 1`
+            aux_residuals:  [4, 2560] float16 entering layers [10, 16, 21, 26] at `seq_len - 1`
         """
         h = inputs_embeds
         aux_taps: list[torch.Tensor] = []
         for idx, layer in enumerate(self.layers):
             if idx in RES_LAYERS:
-                aux_taps.append(h[0, -1, :].to(torch.float16))
+                tap = torch.matmul(last_pos_selector, h)[0, 0, :].to(torch.float16)
+                aux_taps.append(tap)
             h = layer(h, rope_cos, rope_sin, attn_mask=attn_mask)
-        h_last = self.norm(h)[:, -1, :]  # [1, 2560]
+        h_last = torch.matmul(last_pos_selector, self.norm(h))[:, 0, :]  # [1, 2560]
         logits = self.readout_lm_head(h_last).to(torch.float32)  # [1, R]
         aux = torch.stack(aux_taps, dim=0)  # [4, 2560] fp16
         return logits, aux
@@ -358,33 +375,18 @@ class DynamicDecoderCore(nn.Module):
         inputs_embeds: torch.Tensor,
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
-        cache_pos: torch.Tensor,
+        cache_offset: torch.Tensor,
+        kv_mask: torch.Tensor,
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
         conv_states: torch.Tensor,
         rec_states: torch.Tensor,
     ) -> torch.Tensor:
-        """Stateful causal forward for Box prefill (`S = prompt_len`) AND decode (`S = 1`).
+        """Stateful causal forward for Box prefill (`S = 64` chunks) AND decode (`S = 1`).
 
-        Args:
-            inputs_embeds: [1, S, 2560]
-            rope_cos:      [1, S, 64]
-            rope_sin:      [1, S, 64]
-            cache_pos:     [1, T_total] int32 (length T_total = offset + S)
-            k_cache, v_cache: [8, 1, 4, box_ctx, 256]
-            conv_states:   [24, 1, 4, 8192]
-            rec_states:    [24, 1, 32, 128, 128]
-        Returns:
-            readout_logits: [1, R] float32 at the last token of this step
+        Because `cache_offset` is static `[1]` and `kv_mask` is `[1, 1, S, box_ctx]`,
+        ALL decode tokens share ONE fixed shape (`S = 1`) -> zero MPSGraph re-compiles!
         """
-        S = inputs_embeds.shape[1]
-        T = cache_pos.shape[-1]
-        torch._check_is_size(S)
-        torch._check_is_size(T)
-        offset = T - S
-        torch._check_is_size(offset)
-
-        kv = KVCache(k_cache, v_cache)
         dc = DeltaNetCache(conv_states, rec_states)
         h = inputs_embeds
         for layer in self.layers:
@@ -392,10 +394,11 @@ class DynamicDecoderCore(nn.Module):
                 h,
                 rope_cos,
                 rope_sin,
-                kv_cache=kv,
+                attn_mask=kv_mask,
+                k_cache=k_cache,
+                v_cache=v_cache,
                 delta_cache=dc,
-                cache_offset=offset,
-                cache_seq_len=T,
+                cache_offset=cache_offset,
             )
         h_last = self.norm(h)[:, -1, :]  # [1, 2560]
         return self.readout_lm_head(h_last).to(torch.float32)
@@ -412,8 +415,9 @@ class _DecideEntrypoint(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         attn_mask: torch.Tensor,
+        last_pos_selector: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.core.forward_decide(inputs_embeds, rope_cos, rope_sin, attn_mask)
+        return self.core.forward_decide(inputs_embeds, rope_cos, rope_sin, attn_mask, last_pos_selector)
 
 
 class _BoxStepEntrypoint(nn.Module):
@@ -426,14 +430,15 @@ class _BoxStepEntrypoint(nn.Module):
         inputs_embeds: torch.Tensor,
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
-        cache_pos: torch.Tensor,
+        cache_offset: torch.Tensor,
+        kv_mask: torch.Tensor,
         k_cache: torch.Tensor,
         v_cache: torch.Tensor,
         conv_states: torch.Tensor,
         rec_states: torch.Tensor,
     ) -> torch.Tensor:
         return self.core.forward_box_step(
-            inputs_embeds, rope_cos, rope_sin, cache_pos, k_cache, v_cache, conv_states, rec_states
+            inputs_embeds, rope_cos, rope_sin, cache_offset, kv_mask, k_cache, v_cache, conv_states, rec_states
         )
 
 
@@ -461,9 +466,10 @@ class H2ODynamicBackbone(nn.Module):
         rope_cos: torch.Tensor,
         rope_sin: torch.Tensor,
         attn_mask: torch.Tensor,
+        last_pos_selector: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Default forward = `decide` (used by `coreai-opt` palettization trace)."""
-        return self.core.forward_decide(inputs_embeds, rope_cos, rope_sin, attn_mask)
+        return self.core.forward_decide(inputs_embeds, rope_cos, rope_sin, attn_mask, last_pos_selector)
 
     def decide_entrypoint(self) -> nn.Module:
         return _DecideEntrypoint(self.core)

@@ -86,8 +86,12 @@ def audit_palettization(model: H2ODynamicBackbone) -> dict[str, object]:
     for name, mod in model.core.named_modules():
         if not isinstance(mod, torch.nn.Linear):
             continue
-        fq = getattr(mod, "weight_fake_quantizer", None) or getattr(mod, "weight_fake_quant", None)
-        if fq is not None and hasattr(fq, "lut") and fq.lut is not None:
+        fq = None
+        for sub in mod.modules():
+            if sub is not mod and hasattr(sub, "lut") and sub.lut is not None:
+                fq = sub
+                break
+        if fq is not None:
             n_entries = int(fq.lut.shape[-2]) if fq.lut.ndim >= 2 else int(fq.lut.shape[-1])
             nbits = int(round(np.log2(n_entries))) if n_entries > 0 else -1
             counts[f"lut_{nbits}bit"] += 1
@@ -138,20 +142,24 @@ def build_dynamic_ai_program(
         entrypoint_name="embed",
     )
 
-    # 2. Dynamic `decide` (two-way bidirectional OR causal via attn_mask [1, 1, S, S])
+    # 2. Dynamic `decide` (two-way bidirectional OR causal via attn_mask [1, 1, S, S] + last_pos_selector [1, 1, S])
     print("Staging `decide`...", flush=True)
     s_dec = torch.export.Dim("seq_dec", min=1, max=max_decide_seq)
+    sel0 = torch.zeros(1, 1, 16, dtype=dtype)
+    sel0[0, 0, 15] = 1.0
     dec_kwargs = dict(
         inputs_embeds=torch.zeros(1, 16, cfg.hidden_size, dtype=dtype),
         rope_cos=torch.ones(1, 16, 64, dtype=dtype),
         rope_sin=torch.zeros(1, 16, 64, dtype=dtype),
         attn_mask=torch.zeros(1, 1, 16, 16, dtype=dtype),
+        last_pos_selector=sel0,
     )
     dec_dyn = {
         "inputs_embeds": {1: s_dec},
         "rope_cos": {1: s_dec},
         "rope_sin": {1: s_dec},
         "attn_mask": {2: s_dec, 3: s_dec},
+        "last_pos_selector": {2: s_dec},
     }
 
     def export_decide(mod: torch.nn.Module) -> torch.export.ExportedProgram:
@@ -166,22 +174,22 @@ def build_dynamic_ai_program(
         model.decide_entrypoint().eval(),
         export_fn=export_decide,
         externalize_modules=EXTERNALIZE_SPECS,
-        input_names=("inputs_embeds", "rope_cos", "rope_sin", "attn_mask"),
+        input_names=("inputs_embeds", "rope_cos", "rope_sin", "attn_mask", "last_pos_selector"),
         output_names=("readout_logits", "aux_residuals"),
         entrypoint_name="decide",
     )
 
-    # 3. Dynamic stateful `box_step` (prefill S=prompt_len + decode S=1 sharing all weights!)
+    # 3. Dynamic stateful `box_step` (zero-recompile fixed S=64 prefill + S=1 decode!)
     if include_box:
         print(f"Staging `box_step` (box_ctx={box_ctx})...", flush=True)
         shapes = model.cache_shapes(box_ctx=box_ctx)
         s_box = torch.export.Dim("qlen_box", min=1, max=box_ctx)
-        t_box = torch.export.Dim("tlen_box", min=1, max=box_ctx)
         box_kwargs = dict(
             inputs_embeds=torch.zeros(1, 16, cfg.hidden_size, dtype=dtype),
             rope_cos=torch.ones(1, 16, 64, dtype=dtype),
             rope_sin=torch.zeros(1, 16, 64, dtype=dtype),
-            cache_pos=torch.arange(20, dtype=torch.int32).unsqueeze(0),
+            cache_offset=torch.tensor([4], dtype=torch.int32),
+            kv_mask=torch.zeros(1, 1, 16, box_ctx, dtype=dtype),
             k_cache=torch.zeros(shapes["k_cache"], dtype=dtype),
             v_cache=torch.zeros(shapes["v_cache"], dtype=dtype),
             conv_states=torch.zeros(shapes["conv_states"], dtype=dtype),
@@ -191,7 +199,8 @@ def build_dynamic_ai_program(
             "inputs_embeds": {1: s_box},
             "rope_cos": {1: s_box},
             "rope_sin": {1: s_box},
-            "cache_pos": {1: t_box},
+            "cache_offset": None,
+            "kv_mask": {2: s_box},
             "k_cache": None,
             "v_cache": None,
             "conv_states": None,
@@ -210,7 +219,7 @@ def build_dynamic_ai_program(
             model.box_step_entrypoint().eval(),
             export_fn=export_box,
             externalize_modules=EXTERNALIZE_SPECS,
-            input_names=("inputs_embeds", "rope_cos", "rope_sin", "cache_pos"),
+            input_names=("inputs_embeds", "rope_cos", "rope_sin", "cache_offset", "kv_mask"),
             state_names=("k_cache", "v_cache", "conv_states", "rec_states"),
             output_names=("readout_logits",),
             entrypoint_name="box_step",
@@ -287,11 +296,14 @@ def main() -> None:
         pal_dict = yaml.safe_load((ROOT / args.config).read_text())
         pal_cfg = KMeansPalettizerConfig.from_dict(pal_dict)
         ex_s = 16
+        ex_sel = torch.zeros(1, 1, ex_s, dtype=torch.float16)
+        ex_sel[0, 0, ex_s - 1] = 1.0
         ex_inputs = (
             torch.randn(1, ex_s, model.config.hidden_size, dtype=torch.float16),
             torch.ones(1, ex_s, 64, dtype=torch.float16),
             torch.zeros(1, ex_s, 64, dtype=torch.float16),
             torch.zeros(1, 1, ex_s, ex_s, dtype=torch.float16),
+            ex_sel,
         )
         tp0 = time.time()
         model = palettize_pytorch_model(model, ex_inputs, pal_cfg)
@@ -324,13 +336,15 @@ def main() -> None:
         ids_t = torch.tensor([ids], dtype=torch.int32)
         emb = model.embedder(ids_t)
         neg_inf = torch.finfo(torch.float16).min
+        sel_probe = torch.zeros(1, 1, S, dtype=torch.float16)
+        sel_probe[0, 0, S - 1] = 1.0
         for mode_name, bidir in (("two_way", True), ("one_way", False)):
             mask = (
                 torch.zeros((1, 1, S, S), dtype=torch.float16)
                 if bidir
                 else torch.triu(torch.full((S, S), neg_inf, dtype=torch.float16), diagonal=1).view(1, 1, S, S)
             )
-            logits, aux = model.core.forward_decide(emb, cos16, sin16, mask)
+            logits, aux = model.core.forward_decide(emb, cos16, sin16, mask, sel_probe)
             lps = logits_to_option_logprobs(logits.float().numpy()[0], label_groups, rv["id_to_row"])
             p = probabilities(lps, 1.0)
             ans = format_calibrated_answer(

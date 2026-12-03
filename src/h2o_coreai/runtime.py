@@ -152,6 +152,16 @@ class H2OCoreAIRuntime:
         out = await fn(inputs={"input_ids": crt.NDArray(np.ascontiguousarray(arr))})
         return np.array(out["inputs_embeds"].numpy(), dtype=np.float16, copy=True)
 
+    DECIDE_CACHE_BUCKETS: tuple[int, ...] = (256, 768, 1536, 3072, 4096)
+
+    def _pick_cache_len(self, seq_len: int, *, use_cache_buckets: bool = True) -> int:
+        if not use_cache_buckets:
+            return seq_len
+        for b in self.DECIDE_CACHE_BUCKETS:
+            if seq_len <= b:
+                return b
+        return seq_len
+
     async def forward_decide(
         self,
         input_ids: Sequence[int],
@@ -160,11 +170,16 @@ class H2OCoreAIRuntime:
         image_embeds_list: Sequence[np.ndarray] = (),
         image_grids_thw: Sequence[tuple[int, int, int]] = (),
         bidirectional: bool = True,
+        use_cache_buckets: bool = True,
     ) -> dict[str, Any]:
         seq_len = len(input_ids)
+        t_len = self._pick_cache_len(seq_len, use_cache_buckets=use_cache_buckets)
 
-        # 1. Embed exact sequence length (no padding!) + scatter vision embeddings into <|image_pad|>
-        x = await self.embed_tokens(input_ids)  # [1, S, 2560] fp16
+        # 1. Embed padded length + scatter vision embeddings into <|image_pad|>
+        padded_ids = list(input_ids) + [0] * (t_len - seq_len)
+        x = await self.embed_tokens(padded_ids)  # [1, T, 2560] fp16
+        if seq_len < t_len:
+            x[:, seq_len:, :] = 0.0
         if image_embeds_list:
             cat_img = np.concatenate(image_embeds_list, axis=0).astype(np.float16, copy=False)
             pad_positions = [i for i, tid in enumerate(input_ids) if tid == IMAGE_PAD_TOKEN_ID]
@@ -173,28 +188,38 @@ class H2OCoreAIRuntime:
             )
             x[0, pad_positions, :] = cat_img
 
-        # 2. Precompute 3-plane interleaved M-RoPE cos/sin on host -> [1, S, 64] fp16
+        # 2. Precompute 3-plane interleaved M-RoPE cos/sin on host -> [1, T, 64] fp16
         pos_3d, next_pos = compute_mrope_positions(mm_token_type_ids, image_grids_thw)
         cos_t, sin_t = compute_mrope_cos_sin(pos_3d, dtype=torch.float16)
-        rope_cos = np.ascontiguousarray(cos_t.numpy(), dtype=np.float16)
-        rope_sin = np.ascontiguousarray(sin_t.numpy(), dtype=np.float16)
+        rope_cos = np.ones((1, t_len, 64), dtype=np.float16)
+        rope_sin = np.zeros((1, t_len, 64), dtype=np.float16)
+        rope_cos[:, :seq_len, :] = cos_t.numpy()
+        rope_sin[:, :seq_len, :] = sin_t.numpy()
 
-        # 3. 4D additive mask [1, 1, S, S]: all zeros (two-way) OR upper-tri -inf (causal)
+        # 3. 4D additive mask [1, 1, T, T]: trailing padded keys masked to -inf!
+        neg_val = np.float16(-65504.0)
+        attn_mask = np.full((1, 1, t_len, t_len), neg_val, dtype=np.float16)
         if bidirectional:
-            attn_mask = np.zeros((1, 1, seq_len, seq_len), dtype=np.float16)
+            attn_mask[0, 0, :seq_len, :seq_len] = 0.0
         else:
-            neg_val = np.float16(-65504.0)
             tri = np.triu(np.full((seq_len, seq_len), neg_val, dtype=np.float16), k=1)
-            attn_mask = np.ascontiguousarray(tri.reshape(1, 1, seq_len, seq_len))
+            attn_mask[0, 0, :seq_len, :seq_len] = tri
+        if seq_len < t_len:
+            idx = np.arange(seq_len, t_len)
+            attn_mask[0, 0, idx, idx] = 0.0
+
+        last_sel = np.zeros((1, 1, t_len), dtype=np.float16)
+        last_sel[0, 0, seq_len - 1] = 1.0
 
         fn = self._get_fn("decide")
         t0 = time.time()
         out = await fn(
             inputs={
                 "inputs_embeds": crt.NDArray(np.ascontiguousarray(x)),
-                "rope_cos": crt.NDArray(rope_cos),
-                "rope_sin": crt.NDArray(rope_sin),
-                "attn_mask": crt.NDArray(attn_mask),
+                "rope_cos": crt.NDArray(np.ascontiguousarray(rope_cos)),
+                "rope_sin": crt.NDArray(np.ascontiguousarray(rope_sin)),
+                "attn_mask": crt.NDArray(np.ascontiguousarray(attn_mask)),
+                "last_pos_selector": crt.NDArray(np.ascontiguousarray(last_sel)),
             }
         )
         ms = (time.time() - t0) * 1000.0
@@ -204,6 +229,7 @@ class H2OCoreAIRuntime:
             "readout_logits": logits,
             "aux_residuals": aux_res,
             "seq_len": seq_len,
+            "bucket_t": t_len,
             "backbone_ms": ms,
             "next_pos": next_pos,
         }
@@ -286,7 +312,7 @@ class H2OCoreAIRuntime:
             "raw_probs_t1": raw_probs_t1,
             "logprobs": lps,
             "seq_len": fwd["seq_len"],
-            "bucket_t": fwd["seq_len"],
+            "bucket_t": fwd["bucket_t"],
             "buckets": chosen_buckets,
             "aux_residuals": fwd["aux_residuals"],
             "readout_logits": fwd["readout_logits"],
@@ -329,24 +355,38 @@ class H2OCoreAIRuntime:
         }
         for arr in state.values():
             arr.numpy().fill(0)
+        box_ctx = int(state["k_cache"].shape[3])
+        neg_val = np.float16(-65504.0)
 
         t_box0 = time.time()
         fsm = BoxJSONGrammarFSM(self.readout_vocab["token_ids"], self.tokenizer)
         gen_text = ""
         steps = []
 
-        # Step 0: One-shot causal prefill of the entire prompt! Returns logits for the 1st generated token!
-        out = await box_fn(
-            inputs={
-                "inputs_embeds": crt.NDArray(np.ascontiguousarray(prompt_x)),
-                "rope_cos": crt.NDArray(cos_np),
-                "rope_sin": crt.NDArray(sin_np),
-                "cache_pos": crt.NDArray(np.arange(seq_len, dtype=np.int32).reshape(1, seq_len)),
-            },
-            state=state,
-        )
-        cur_total = seq_len
+        # Prefill prompt using fixed chunk sizes (64, 16, 1) -> ONLY 3 cached Metal shapes ever!
+        cur_off = 0
+        last_out = None
+        while cur_off < seq_len:
+            rem = seq_len - cur_off
+            chunk = 64 if rem >= 64 else (16 if rem >= 16 else 1)
+            kv_mask = np.full((1, 1, chunk, box_ctx), neg_val, dtype=np.float16)
+            for qi in range(chunk):
+                kv_mask[0, 0, qi, : cur_off + qi + 1] = 0.0
+            last_out = await box_fn(
+                inputs={
+                    "inputs_embeds": crt.NDArray(np.ascontiguousarray(prompt_x[:, cur_off : cur_off + chunk, :])),
+                    "rope_cos": crt.NDArray(np.ascontiguousarray(cos_np[:, cur_off : cur_off + chunk, :])),
+                    "rope_sin": crt.NDArray(np.ascontiguousarray(sin_np[:, cur_off : cur_off + chunk, :])),
+                    "cache_offset": crt.NDArray(np.array([cur_off], dtype=np.int32)),
+                    "kv_mask": crt.NDArray(np.ascontiguousarray(kv_mask)),
+                },
+                state=state,
+            )
+            cur_off += chunk
+
         text_pos = next_pos
+        out = last_out
+        assert out is not None
 
         for _ in range(BOX_MAX_TOKENS):
             logits_r = np.array(out["readout_logits"].numpy(), dtype=np.float32, copy=True)[0]
@@ -355,21 +395,24 @@ class H2OCoreAIRuntime:
                 break
             steps.append(step_rec)
 
-            # Decode 1 token at cur_total -> new total = cur_total + 1
+            # Decode 1 token at cur_off (ALWAYS fixed shape S=1 -> zero MPSGraph re-compile!)
             tok_x = await self.embed_tokens([step_rec.token_id])  # [1, 1, 2560]
             p3 = np.array([[text_pos], [text_pos], [text_pos]], dtype=np.int64)
             c1, s1 = compute_mrope_cos_sin(p3, dtype=torch.float16)
-            cur_total += 1
-            text_pos += 1
+            kv_mask = np.full((1, 1, 1, box_ctx), neg_val, dtype=np.float16)
+            kv_mask[0, 0, 0, : cur_off + 1] = 0.0
             out = await box_fn(
                 inputs={
                     "inputs_embeds": crt.NDArray(np.ascontiguousarray(tok_x)),
                     "rope_cos": crt.NDArray(np.ascontiguousarray(c1.numpy(), dtype=np.float16)),
                     "rope_sin": crt.NDArray(np.ascontiguousarray(s1.numpy(), dtype=np.float16)),
-                    "cache_pos": crt.NDArray(np.arange(cur_total, dtype=np.int32).reshape(1, cur_total)),
+                    "cache_offset": crt.NDArray(np.array([cur_off], dtype=np.int32)),
+                    "kv_mask": crt.NDArray(np.ascontiguousarray(kv_mask)),
                 },
                 state=state,
             )
+            cur_off += 1
+            text_pos += 1
 
         box_ms = (time.time() - t_box0) * 1000.0
         parsed = parse_box_and_confidence(steps)
