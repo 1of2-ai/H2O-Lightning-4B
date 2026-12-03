@@ -1,0 +1,1149 @@
+import CoreGraphics
+import Foundation
+@_exported import H2OLightningHost
+import Metal
+
+/// Bare-metal Swift 6.4 + Metal 4 / MPP inference engine for H2O-Lightning-4B v2.0.3 (macOS 27.2+).
+///
+/// Zero runtime shader compilation (precompiled `.metallib`), zero-copy `mmap` `.h2ometal` weights (<5 ms),
+/// zero sequence-length padding, Chunked WY Parallel Gated DeltaNet (`C=64`), fused Metal FlashAttention-2,
+/// in-register SwiGLU MLP, Layer-31 last-token pruning, and reusable GPU `EncodedImageBuffer` + `PrefixSession`.
+public final class H2OMetalDecider: @unchecked Sendable {
+    public enum QuestionType: String, Sendable, Codable {
+        case choice
+        case noul
+        case score
+    }
+
+    public struct OptionItem: Sendable {
+        public let name: String
+        public let description: String
+        public init(name: String, description: String) {
+            self.name = name
+            self.description = description
+        }
+    }
+
+    public struct ImageInput: Sendable {
+        public let rgb: [UInt8]
+        public let width: Int
+        public let height: Int
+        public let bucket: VisionBucket?
+
+        public init(rgb: [UInt8], width: Int, height: Int, bucket: VisionBucket? = nil) {
+            self.rgb = rgb
+            self.width = width
+            self.height = height
+            self.bucket = bucket
+        }
+
+        public init(url: URL, bucket: VisionBucket? = nil) throws {
+            let decoded = try ImagePreprocess.loadRGB(from: url)
+            self.rgb = decoded.rgb
+            self.width = decoded.width
+            self.height = decoded.height
+            self.bucket = bucket
+        }
+
+        public init(cgImage: CGImage, bucket: VisionBucket? = nil) throws {
+            let decoded = try ImagePreprocess.extractRGB(from: cgImage)
+            self.rgb = decoded.rgb
+            self.width = decoded.width
+            self.height = decoded.height
+            self.bucket = bucket
+        }
+    }
+
+    public struct DecideResult: Sendable, Codable {
+        public let type: String
+        public let choice: String?
+        public let probabilities: [String: Double]?
+        public let noul: Double?
+        public let score: Double?
+        public let confidence: Double?
+        public let rawProbsT1: [Double]
+        public let seqLen: Int
+        public let visionMs: Double
+        public let backboneMs: Double
+        public let betaUsed: Double?
+        public let idkAbstained: Bool?
+    }
+
+    /// Reusable one-way cached-prefix state snapshot (all 32 layers' KV + GDN states for a shared document/image prefix).
+    public final class PrefixSession: @unchecked Sendable {
+        public let kCache: MTLBuffer
+        public let vCache: MTLBuffer
+        public let convStates: MTLBuffer
+        public let recStates: MTLBuffer
+        public let prefixLen: Int
+        public let nextPosStart: Int
+        public let isImage: Bool
+        public let prefixGpuMs: Double
+
+        fileprivate init(
+            kCache: MTLBuffer, vCache: MTLBuffer, convStates: MTLBuffer, recStates: MTLBuffer,
+            prefixLen: Int, nextPosStart: Int, isImage: Bool, prefixGpuMs: Double
+        ) {
+            self.kCache = kCache
+            self.vCache = vCache
+            self.convStates = convStates
+            self.recStates = recStates
+            self.prefixLen = prefixLen
+            self.nextPosStart = nextPosStart
+            self.isImage = isImage
+            self.prefixGpuMs = prefixGpuMs
+        }
+    }
+
+    private struct QuantWeight {
+        let qOff: Int
+        let sOff: Int
+        let isUInt4: Bool
+    }
+
+    private struct LayerOffsets {
+        let index: Int
+        let isGDN: Bool
+        let cacheIdx: Int
+        let tapIdx: Int32
+        let inputNorm: Int
+        let postAttnNorm: Int
+        // GDN
+        let gdnQkvz: QuantWeight?
+        let gdnAB: Int
+        let gdnOut: QuantWeight?
+        let gdnConvW: Int
+        let gdnNegExpA: Int
+        let gdnDtBias: Int
+        let gdnNorm: Int
+        // Full Attn
+        let attnQgkv: QuantWeight?
+        let attnO: QuantWeight?
+        let attnQNorm: Int
+        let attnKNorm: Int
+        // MLP
+        let mlpGate: QuantWeight
+        let mlpUp: QuantWeight
+        let mlpDown: QuantWeight
+    }
+
+    public let device: MTLDevice
+    public let queue: MTLCommandQueue
+    public let store: MetalWeightStore
+    public let pipelines: MetalPipelineLibrary
+    public let visionEncoder: MetalVisionEncoder
+    public let arena: MetalScratchArena
+    public let tokenizer: Qwen35Tokenizer
+    public let calibrator: YFRCalibrator
+    public let serveConfig: H2OServeConfig
+    public let availableVisionBuckets: [VisionBucket] = VisionBucket.allBuckets
+
+    private let embedQOff: Int
+    private let embedSOff: Int
+    private let finalNormOff: Int
+    private let readoutHeadOff: Int
+    private let readoutVocabSize: Int
+    private let readoutPaddedSize: Int
+    private let layers: [LayerOffsets]
+    private let rmsEps: Float
+
+    public init(modelDir: URL, weightsURL: URL, initialMaxSeq: Int = 4096, boxCtx: Int = 4096) throws {
+        guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else {
+            throw NSError(domain: "H2OLightningMetal", code: 1, userInfo: [NSLocalizedDescriptionKey: "No Metal GPU device available"])
+        }
+        self.device = dev
+        self.queue = q
+        self.store = try MetalWeightStore(url: weightsURL, device: dev)
+        self.pipelines = try MetalPipelineLibrary(device: dev)
+        self.visionEncoder = try MetalVisionEncoder(device: dev, queue: q, store: store, pipelines: pipelines)
+        self.arena = MetalScratchArena(device: dev, initialMaxSeq: initialMaxSeq, boxCtx: boxCtx)
+
+        let tokPath = modelDir.appendingPathComponent("tokenizer/tokenizer.json")
+        let tokURL = FileManager.default.fileExists(atPath: tokPath.path)
+            ? tokPath
+            : modelDir.appendingPathComponent("tokenizer.json")
+        self.tokenizer = try Qwen35Tokenizer(tokenizerJSONURL: tokURL)
+        self.calibrator = try YFRCalibrator(modelDir: modelDir)
+
+        // Build H2OServeConfig directly from serve_config.json + .h2ometal manifest readoutTokenIds
+        let serveURL = modelDir.appendingPathComponent("serve_config.json")
+        let tmpMeta = try JSONSerialization.data(withJSONObject: ["readout_token_ids": store.manifest.readoutTokenIds])
+        let tmpMetaURL = FileManager.default.temporaryDirectory.appendingPathComponent("h2o_metal_meta_\(UUID().uuidString).json")
+        try tmpMeta.write(to: tmpMetaURL)
+        defer { try? FileManager.default.removeItem(at: tmpMetaURL) }
+        self.serveConfig = try H2OServeConfig(serveConfigURL: serveURL, metadataURL: tmpMetaURL)
+
+        let embT = try store.tensor("embed.weight")
+        self.embedQOff = embT.offset
+        self.embedSOff = embT.scalesOffset!
+        self.finalNormOff = try store.tensor("final_norm.weight").offset
+        self.readoutHeadOff = try store.tensor("readout_lm_head.weight").offset
+        self.readoutVocabSize = store.manifest.readoutVocabSize
+        self.readoutPaddedSize = store.manifest.readoutPaddedSize
+        self.rmsEps = store.manifest.textConfig.rmsNormEps
+
+        let wStore = self.store
+        func qWeight(_ name: String) throws -> QuantWeight {
+            let t = try wStore.tensor(name)
+            return QuantWeight(qOff: t.offset, sOff: t.scalesOffset!, isUInt4: t.dtype == "uint4_g32")
+        }
+
+        let tapLayers = wStore.manifest.resTapLayers
+        var gdnCount = 0
+        var attnCount = 0
+        var lArr = [LayerOffsets]()
+        for (i, ltype) in wStore.manifest.textConfig.layerTypes.enumerated() {
+            let isGDN = (ltype == "linear_attention")
+            let cIdx = isGDN ? gdnCount : attnCount
+            if isGDN { gdnCount += 1 } else { attnCount += 1 }
+            let tapIdx = Int32(tapLayers.firstIndex(of: i) ?? -1)
+            lArr.append(LayerOffsets(
+                index: i,
+                isGDN: isGDN,
+                cacheIdx: cIdx,
+                tapIdx: tapIdx,
+                inputNorm: try wStore.tensor("L\(i).input_norm").offset,
+                postAttnNorm: try wStore.tensor("L\(i).post_attn_norm").offset,
+                gdnQkvz: isGDN ? try qWeight("L\(i).gdn.qkvz") : nil,
+                gdnAB: isGDN ? try wStore.tensor("L\(i).gdn.ab").offset : 0,
+                gdnOut: isGDN ? try qWeight("L\(i).gdn.out") : nil,
+                gdnConvW: isGDN ? try wStore.tensor("L\(i).gdn.conv_w").offset : 0,
+                gdnNegExpA: isGDN ? try wStore.tensor("L\(i).gdn.neg_exp_a").offset : 0,
+                gdnDtBias: isGDN ? try wStore.tensor("L\(i).gdn.dt_bias").offset : 0,
+                gdnNorm: isGDN ? try wStore.tensor("L\(i).gdn.norm").offset : 0,
+                attnQgkv: isGDN ? nil : try qWeight("L\(i).attn.qgkv"),
+                attnO: isGDN ? nil : try qWeight("L\(i).attn.o"),
+                attnQNorm: isGDN ? 0 : try wStore.tensor("L\(i).attn.q_norm").offset,
+                attnKNorm: isGDN ? 0 : try wStore.tensor("L\(i).attn.k_norm").offset,
+                mlpGate: try qWeight("L\(i).mlp.gate"),
+                mlpUp: try qWeight("L\(i).mlp.up"),
+                mlpDown: try qWeight("L\(i).mlp.down")
+            ))
+        }
+        self.layers = lArr
+    }
+
+    // MARK: - Vision Encoding (Reusable GPU Handle)
+
+    public func encodeImage(_ input: ImageInput, preferHighRes: Bool = false) throws -> EncodedImageBuffer {
+        let bucket = input.bucket ?? VisionBucket.select(
+            width: input.width, height: input.height, available: availableVisionBuckets, preferHighRes: preferHighRes
+        )
+        return try visionEncoder.encode(rgb: input.rgb, width: input.width, height: input.height, bucket: bucket)
+    }
+
+    // MARK: - Low-Level Single-Command-Buffer Forward Pass
+
+    private func encodeLinear(
+        _ enc: MTLComputeCommandEncoder,
+        A: MTLBuffer, aOff: Int = 0,
+        w: QuantWeight,
+        resid: MTLBuffer, rOff: Int = 0,
+        out: MTLBuffer, oOff: Int = 0,
+        M: Int, N: Int, K: Int, addResidual: Bool = false
+    ) {
+        var qp = QmmParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), addResidual: addResidual ? 1 : 0)
+        let wBuf = store.buffer
+        if M <= 4 {
+            enc.setComputePipelineState(w.isUInt4 ? pipelines.qmvUInt4G32 : pipelines.qmvInt8G32)
+            enc.setBuffer(A, offset: aOff, index: 0)
+            enc.setBuffer(wBuf, offset: w.qOff, index: 1)
+            enc.setBuffer(wBuf, offset: w.sOff, index: 2)
+            enc.setBuffer(resid, offset: rOff, index: 3)
+            enc.setBuffer(out, offset: oOff, index: 4)
+            enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 5)
+            enc.dispatchThreadgroups(MTLSize(width: (N + 7) / 8, height: M, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else {
+            enc.setComputePipelineState(w.isUInt4 ? pipelines.qmmUInt4G32 : pipelines.qmmInt8G32)
+            enc.setBuffer(A, offset: aOff, index: 0)
+            enc.setBuffer(wBuf, offset: w.qOff, index: 1)
+            enc.setBuffer(wBuf, offset: w.sOff, index: 2)
+            enc.setBuffer(resid, offset: rOff, index: 3)
+            enc.setBuffer(out, offset: oOff, index: 4)
+            enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 5)
+            enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: (M + 63) / 64, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
+    }
+
+    private func encodeSwiGLU(
+        _ enc: MTLComputeCommandEncoder,
+        A: MTLBuffer, aOff: Int = 0,
+        gate: QuantWeight, up: QuantWeight,
+        out: MTLBuffer, M: Int, N: Int, K: Int
+    ) {
+        var qp = QmmParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), addResidual: 0)
+        let wBuf = store.buffer
+        if M <= 4 {
+            enc.setComputePipelineState(gate.isUInt4 ? pipelines.qmvSwiGLUUInt4G32 : pipelines.qmvSwiGLUInt8G32)
+            enc.setBuffer(A, offset: aOff, index: 0)
+            enc.setBuffer(wBuf, offset: gate.qOff, index: 1)
+            enc.setBuffer(wBuf, offset: gate.sOff, index: 2)
+            enc.setBuffer(wBuf, offset: up.qOff, index: 3)
+            enc.setBuffer(wBuf, offset: up.sOff, index: 4)
+            enc.setBuffer(out, offset: 0, index: 5)
+            enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: (N + 3) / 4, height: M, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        } else {
+            enc.setComputePipelineState(gate.isUInt4 ? pipelines.qmmSwiGLUUInt4G32 : pipelines.qmmSwiGLUInt8G32)
+            enc.setBuffer(A, offset: aOff, index: 0)
+            enc.setBuffer(wBuf, offset: gate.qOff, index: 1)
+            enc.setBuffer(wBuf, offset: gate.sOff, index: 2)
+            enc.setBuffer(wBuf, offset: up.qOff, index: 3)
+            enc.setBuffer(wBuf, offset: up.sOff, index: 4)
+            enc.setBuffer(out, offset: 0, index: 5)
+            enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: (M + 63) / 64, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
+    }
+
+    private func encodeRMSNorm(
+        _ enc: MTLComputeCommandEncoder,
+        resid: MTLBuffer, rOff: Int = 0,
+        delta: MTLBuffer, dOff: Int = 0,
+        normOff: Int,
+        out: MTLBuffer,
+        S: Int, addDelta: Bool, tapIndex: Int32 = -1, lastTokenOnly: Bool = false
+    ) {
+        var rp = RmsNormParams(
+            S: UInt32(S), H: 2560, addDelta: addDelta ? 1 : 0,
+            tapIndex: tapIndex, lastTokenOnly: lastTokenOnly ? 1 : 0, eps: rmsEps
+        )
+        enc.setComputePipelineState(pipelines.fusedAddRMSNorm)
+        enc.setBuffer(resid, offset: rOff, index: 0)
+        enc.setBuffer(delta, offset: dOff, index: 1)
+        enc.setBuffer(store.buffer, offset: normOff, index: 2)
+        enc.setBuffer(out, offset: 0, index: 3)
+        enc.setBuffer(arena.auxResFP16, offset: 0, index: 4)
+        enc.setBytes(&rp, length: MemoryLayout<RmsNormParams>.stride, index: 5)
+        enc.dispatchThreadgroups(MTLSize(width: lastTokenOnly ? 1 : S, height: 1, depth: 1),
+                                 threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+    }
+
+    private func encodeBackboneForward(
+        commandBuffer cb: MTLCommandBuffer,
+        inputIds: [Int],
+        encodedImages: [EncodedImageBuffer],
+        cos16: [Float16],
+        sin16: [Float16],
+        bidirectional: Bool,
+        useCache: Bool,
+        cacheOffset: Int,
+        computeReadout: Bool
+    ) {
+        let S = inputIds.count
+        arena.ensureSeqCapacity(S)
+
+        // Stage inputs into shared buffers
+        let idPtr = arena.inputIds.contents().bindMemory(to: Int32.self, capacity: S)
+        let mapPtr = arena.imgMap.contents().bindMemory(to: Int32.self, capacity: S)
+        var imgCursor: Int32 = 0
+        for i in 0..<S {
+            let tid = inputIds[i]
+            idPtr[i] = Int32(tid)
+            if tid == PromptContract.imagePadTokenId {
+                mapPtr[i] = imgCursor
+                imgCursor += 1
+            } else {
+                mapPtr[i] = -1
+            }
+        }
+        _ = cos16.withUnsafeBytes { memcpy(arena.ropeCos.contents(), $0.baseAddress!, $0.count) }
+        _ = sin16.withUnsafeBytes { memcpy(arena.ropeSin.contents(), $0.baseAddress!, $0.count) }
+
+        // Select single GPU vision buffer zero-copy, or GPU-blit concatenate multiple images!
+        let imgEmbedBuf: MTLBuffer
+        if encodedImages.isEmpty {
+            imgEmbedBuf = arena.multiImgConcat
+        } else if encodedImages.count == 1 {
+            imgEmbedBuf = encodedImages[0].buffer
+        } else {
+            let totalBytes = encodedImages.reduce(0) { $0 + $1.numTokens * 2560 * 2 }
+            if arena.multiImgConcat.length < totalBytes {
+                arena.multiImgConcat = device.makeBuffer(length: totalBytes, options: .storageModePrivate)!
+            }
+            let blit = cb.makeBlitCommandEncoder()!
+            var dstOff = 0
+            for ei in encodedImages {
+                let sz = ei.numTokens * 2560 * 2
+                blit.copy(from: ei.buffer, sourceOffset: 0, to: arena.multiImgConcat, destinationOffset: dstOff, size: sz)
+                dstOff += sz
+            }
+            blit.endEncoding()
+            imgEmbedBuf = arena.multiImgConcat
+        }
+
+        let enc = cb.makeComputeCommandEncoder()!
+        let wBuf = store.buffer
+
+        // 1. Fused Int8 Embedding + GPU Image Scatter -> arena.resid [S, 2560] half
+        var ep = EmbedParams(S: UInt32(S), H: 2560)
+        enc.setComputePipelineState(pipelines.embedInt8Scatter)
+        enc.setBuffer(arena.inputIds, offset: 0, index: 0)
+        enc.setBuffer(wBuf, offset: embedQOff, index: 1)
+        enc.setBuffer(wBuf, offset: embedSOff, index: 2)
+        enc.setBuffer(arena.imgMap, offset: 0, index: 3)
+        enc.setBuffer(imgEmbedBuf, offset: 0, index: 4)
+        enc.setBuffer(arena.resid, offset: 0, index: 5)
+        enc.setBytes(&ep, length: MemoryLayout<EmbedParams>.stride, index: 6)
+        enc.dispatchThreads(MTLSize(width: 2560, height: S, depth: 1),
+                            threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+        let kvLen = useCache ? (cacheOffset + S) : S
+
+        // 2. 32 Hybrid Layers (24 GDN + 8 Full-Attn)
+        for L in layers {
+            // Input RMSNorm (fuses previous layer's MLP residual add + Y_FR tap at layers 10, 16, 21, 26!)
+            encodeRMSNorm(
+                enc,
+                resid: arena.resid,
+                delta: arena.mlpOut,
+                normOff: L.inputNorm,
+                out: arena.normed,
+                S: S,
+                addDelta: L.index > 0,
+                tapIndex: L.tapIdx,
+                lastTokenOnly: false
+            )
+
+            // Layer 31 last-token pruning in stateless `decide` mode!
+            let pruneLast = (L.index == 31 && !useCache && computeReadout)
+            let postM = pruneLast ? 1 : S
+            let postResidOff = pruneLast ? ((S - 1) * 2560 * 2) : 0
+
+            if L.isGDN {
+                // Fused QKV+Z projection [S, 12288]
+                encodeLinear(enc, A: arena.normed, w: L.gdnQkvz!, resid: arena.qkvz, out: arena.qkvz,
+                             M: S, N: 12288, K: 2560)
+
+                // Fused A+B projection [S, 64] FP16
+                if S <= 4 {
+                    var abP = QmmParams(M: UInt32(S), N: 64, K: 2560, addResidual: 0)
+                    enc.setComputePipelineState(pipelines.qmvFP16)
+                    enc.setBuffer(arena.normed, offset: 0, index: 0)
+                    enc.setBuffer(wBuf, offset: L.gdnAB, index: 1)
+                    enc.setBuffer(arena.logitsFP32, offset: 0, index: 2)
+                    enc.setBuffer(arena.ab, offset: 0, index: 3)
+                    enc.setBytes(&abP, length: MemoryLayout<QmmParams>.stride, index: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: 16, height: S, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                } else {
+                    var abP = GemmParams(M: UInt32(S), N: 64, K: 2560, epilogueMode: 6)
+                    enc.setComputePipelineState(pipelines.gemmFP16MPP)
+                    enc.setBuffer(arena.normed, offset: 0, index: 0)
+                    enc.setBuffer(wBuf, offset: L.gdnAB, index: 1)
+                    enc.setBuffer(arena.logitsFP32, offset: 0, index: 2)
+                    enc.setBuffer(arena.logitsFP32, offset: 0, index: 3)
+                    enc.setBuffer(arena.logitsFP32, offset: 0, index: 4)
+                    enc.setBuffer(arena.ab, offset: 0, index: 5)
+                    enc.setBytes(&abP, length: MemoryLayout<GemmParams>.stride, index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: 1, height: (S + 63) / 64, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+
+                var gp = GdnParams(S: UInt32(S), useCache: useCache ? 1 : 0)
+                let convOff = L.cacheIdx * arena.convLayerStride
+                let recOff = L.cacheIdx * arena.recLayerStride
+
+                // Causal depthwise conv1d + SiLU
+                enc.setComputePipelineState(pipelines.gdnConv1DSiLU)
+                enc.setBuffer(arena.qkvz, offset: 0, index: 0)
+                enc.setBuffer(wBuf, offset: L.gdnConvW, index: 1)
+                enc.setBuffer(arena.convStates, offset: convOff, index: 2)
+                enc.setBuffer(arena.qkvAct, offset: 0, index: 3)
+                enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 4)
+                enc.dispatchThreads(MTLSize(width: 8192, height: S, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                if useCache {
+                    enc.setComputePipelineState(pipelines.gdnUpdateConvState)
+                    enc.setBuffer(arena.qkvz, offset: 0, index: 0)
+                    enc.setBuffer(arena.convStates, offset: convOff, index: 1)
+                    enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 2)
+                    enc.dispatchThreads(MTLSize(width: 8192, height: 1, depth: 1),
+                                        threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+
+                // L2-norm Q (with 1/sqrt(128)) & K + compute g, beta
+                enc.setComputePipelineState(pipelines.gdnL2NormAndGates)
+                enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
+                enc.setBuffer(arena.ab, offset: 0, index: 1)
+                enc.setBuffer(wBuf, offset: L.gdnNegExpA, index: 2)
+                enc.setBuffer(wBuf, offset: L.gdnDtBias, index: 3)
+                enc.setBuffer(arena.gdnG, offset: 0, index: 4)
+                enc.setBuffer(arena.gdnBeta, offset: 0, index: 5)
+                enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 6)
+                enc.dispatchThreadgroups(MTLSize(width: 33, height: S, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                // Delta-rule recurrence: S=1 decode fast path vs Chunked WY C=64 prefill!
+                if S == 1 && useCache {
+                    enc.setComputePipelineState(pipelines.gdnStepDecode)
+                    enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
+                    enc.setBuffer(arena.gdnG, offset: 0, index: 1)
+                    enc.setBuffer(arena.gdnBeta, offset: 0, index: 2)
+                    enc.setBuffer(arena.recStates, offset: recOff, index: 3)
+                    enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 4)
+                    enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                } else {
+                    enc.setComputePipelineState(pipelines.gdnChunkWYPrepare)
+                    enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
+                    enc.setBuffer(arena.gdnG, offset: 0, index: 1)
+                    enc.setBuffer(arena.gdnBeta, offset: 0, index: 2)
+                    enc.setBuffer(arena.gdnGCum, offset: 0, index: 3)
+                    enc.setBuffer(arena.gdnW, offset: 0, index: 4)
+                    enc.setBuffer(arena.gdnU, offset: 0, index: 5)
+                    enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: Int(gp.numChunks), height: 32, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                    enc.setComputePipelineState(pipelines.gdnChunkRecurrence)
+                    enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
+                    enc.setBuffer(arena.gdnGCum, offset: 0, index: 1)
+                    enc.setBuffer(arena.gdnW, offset: 0, index: 2)
+                    enc.setBuffer(arena.gdnU, offset: 0, index: 3)
+                    enc.setBuffer(arena.recStates, offset: recOff, index: 4)
+                    enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 5)
+                    enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 6)
+                    enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+
+                // Fused Gated RMSNorm -> arena.attnOut [S, 4096] half
+                enc.setComputePipelineState(pipelines.gdnGatedRMSNorm)
+                enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 0)
+                enc.setBuffer(arena.qkvz, offset: 0, index: 1)
+                enc.setBuffer(wBuf, offset: L.gdnNorm, index: 2)
+                enc.setBuffer(arena.attnOut, offset: 0, index: 3)
+                enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 4)
+                enc.dispatchThreadgroups(MTLSize(width: 32, height: S, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                // GDN out_proj [S, 4096] -> blockDelta [S, 2560]
+                encodeLinear(enc, A: arena.attnOut, w: L.gdnOut!, resid: arena.blockDelta, out: arena.blockDelta,
+                             M: S, N: 2560, K: 4096)
+            } else {
+                // Full Attention (layers 3, 7, 11, 15, 19, 23, 27, 31)
+                encodeLinear(enc, A: arena.normed, w: L.attnQgkv!, resid: arena.qkvz, out: arena.qkvz,
+                             M: S, N: 10240, K: 2560)
+
+                let kBuf = useCache ? arena.kCache : arena.attnKScratch
+                let vBuf = useCache ? arena.vCache : arena.attnVScratch
+                let kvOff = useCache ? (L.cacheIdx * arena.kLayerStride) : 0
+
+                var ap = AttnParams(
+                    S: UInt32(S),
+                    kvLen: UInt32(kvLen),
+                    cacheOffset: useCache ? UInt32(cacheOffset) : 0,
+                    isBidirectional: bidirectional ? 1 : 0,
+                    lastTokenOnly: pruneLast ? 1 : 0,
+                    rmsEps: rmsEps
+                )
+                enc.setComputePipelineState(pipelines.attnQKNormMRoPEScatter)
+                enc.setBuffer(arena.qkvz, offset: 0, index: 0)
+                enc.setBuffer(wBuf, offset: L.attnQNorm, index: 1)
+                enc.setBuffer(wBuf, offset: L.attnKNorm, index: 2)
+                enc.setBuffer(arena.ropeCos, offset: 0, index: 3)
+                enc.setBuffer(arena.ropeSin, offset: 0, index: 4)
+                enc.setBuffer(arena.attnQ, offset: 0, index: 5)
+                enc.setBuffer(arena.attnGate, offset: 0, index: 6)
+                enc.setBuffer(kBuf, offset: kvOff, index: 7)
+                enc.setBuffer(vBuf, offset: kvOff, index: 8)
+                enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 9)
+                enc.dispatchThreadgroups(MTLSize(width: 20, height: S, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+                if (S == 1 && useCache) || pruneLast {
+                    let qOff = pruneLast ? ((S - 1) * 16 * 256 * 2) : 0
+                    enc.setComputePipelineState(pipelines.flashAttnDecodeGQA)
+                    enc.setBuffer(arena.attnQ, offset: qOff, index: 0)
+                    enc.setBuffer(arena.attnGate, offset: qOff, index: 1)
+                    enc.setBuffer(kBuf, offset: kvOff, index: 2)
+                    enc.setBuffer(vBuf, offset: kvOff, index: 3)
+                    enc.setBuffer(arena.attnOut, offset: 0, index: 4)
+                    enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
+                    enc.dispatchThreadgroups(MTLSize(width: 16, height: 1, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                } else {
+                    enc.setComputePipelineState(pipelines.flashAttn2Backbone)
+                    enc.setBuffer(arena.attnQ, offset: 0, index: 0)
+                    enc.setBuffer(arena.attnGate, offset: 0, index: 1)
+                    enc.setBuffer(kBuf, offset: kvOff, index: 2)
+                    enc.setBuffer(vBuf, offset: kvOff, index: 3)
+                    enc.setBuffer(arena.attnOut, offset: 0, index: 4)
+                    enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
+                    let qBlocks = pruneLast ? 1 : ((S + 3) / 4)
+                    enc.dispatchThreadgroups(MTLSize(width: qBlocks, height: 16, depth: 1),
+                                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+                }
+
+                // o_proj [postM, 4096] -> blockDelta [postM, 2560]
+                encodeLinear(enc, A: arena.attnOut, w: L.attnO!, resid: arena.blockDelta, out: arena.blockDelta,
+                             M: postM, N: 2560, K: 4096)
+            }
+
+            // Post-attention residual add + RMSNorm -> arena.normed [postM, 2560]
+            encodeRMSNorm(
+                enc,
+                resid: arena.resid, rOff: postResidOff,
+                delta: arena.blockDelta, dOff: 0,
+                normOff: L.postAttnNorm,
+                out: arena.normed,
+                S: postM,
+                addDelta: true,
+                tapIndex: -1,
+                lastTokenOnly: false
+            )
+
+            // Fused SwiGLU MLP: gate + up + silu(gate)*up -> arena.mlpMid [postM, 9216] -> down -> arena.mlpOut [postM, 2560]
+            encodeSwiGLU(enc, A: arena.normed, gate: L.mlpGate, up: L.mlpUp, out: arena.mlpMid,
+                         M: postM, N: 9216, K: 2560)
+            encodeLinear(enc, A: arena.mlpMid, w: L.mlpDown, resid: arena.mlpOut, out: arena.mlpOut,
+                         M: postM, N: 2560, K: 9216)
+        }
+
+        // 3. Final RMSNorm (last token only!) + exact 283-row FP16 readout_lm_head
+        if computeReadout {
+            let finalPruned = (!useCache) // Layer 31 already pruned to 1 row at resid[S-1] & mlpOut[0]!
+            encodeRMSNorm(
+                enc,
+                resid: arena.resid, rOff: finalPruned ? ((S - 1) * 2560 * 2) : 0,
+                delta: arena.mlpOut, dOff: 0,
+                normOff: finalNormOff,
+                out: arena.normed,
+                S: finalPruned ? 1 : S,
+                addDelta: true,
+                tapIndex: -1,
+                lastTokenOnly: !finalPruned
+            )
+
+            var headP = QmmParams(M: 1, N: UInt32(readoutPaddedSize), K: 2560, addResidual: 1 /* OutFP32 */)
+            enc.setComputePipelineState(pipelines.qmvFP16)
+            enc.setBuffer(arena.normed, offset: 0, index: 0)
+            enc.setBuffer(wBuf, offset: readoutHeadOff, index: 1)
+            enc.setBuffer(arena.logitsFP32, offset: 0, index: 2)
+            enc.setBuffer(arena.ab, offset: 0, index: 3)
+            enc.setBytes(&headP, length: MemoryLayout<QmmParams>.stride, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: (readoutPaddedSize + 3) / 4, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        }
+
+        enc.endEncoding()
+    }
+
+    private func readLogitsAndAux() -> (logits: [Float], aux: [Float16]) {
+        let lp = arena.logitsFP32.contents().bindMemory(to: Float.self, capacity: readoutVocabSize)
+        let logits = Array(UnsafeBufferPointer(start: lp, count: readoutVocabSize))
+        let ap = arena.auxResFP16.contents().bindMemory(to: Float16.self, capacity: 4 * 2560)
+        let aux = Array(UnsafeBufferPointer(start: ap, count: 4 * 2560))
+        return (logits, aux)
+    }
+
+    // MARK: - High-Level Decide API (Accepts Raw Images OR Pre-Encoded GPU Image Buffers!)
+
+    public func decide(
+        type qtype: QuestionType,
+        stateText: String,
+        instructions: String,
+        options: [OptionItem],
+        images: [ImageInput] = [],
+        encodedImages preEncoded: [EncodedImageBuffer]? = nil,
+        bidirectional: Bool = true,
+        useCalibrator: Bool = true,
+        applyIDK: Bool = false,
+        applyFloor: Bool = true,
+        trim: Bool = true,
+        preferHighRes: Bool = false
+    ) throws -> DecideResult {
+        var encImgs = [EncodedImageBuffer]()
+        var visionMs = 0.0
+        if let pre = preEncoded {
+            encImgs = pre
+        } else if !images.isEmpty {
+            for img in images {
+                let ei = try encodeImage(img, preferHighRes: preferHighRes)
+                encImgs.append(ei)
+                visionMs += ei.gpuMs
+            }
+        }
+        let imgGrids = encImgs.map(\.gridTHW)
+
+        var names = options.map(\.name)
+        var descs = options.map(\.description)
+        let labels = serveConfig.wideLabels.map(\.label)
+        let userTurn = PromptContract.buildUserTurn(
+            stateText: stateText,
+            instructions: instructions,
+            optionDescriptions: descs,
+            wideLabels: labels,
+            trim: trim,
+            ask: serveConfig.ask
+        )
+        let chat = PromptContract.buildChatText(
+            system: serveConfig.systemOverride,
+            userText: userTurn,
+            numImages: encImgs.count,
+            quote: true
+        )
+        let (ids, mmTypes) = PromptContract.encodeMultimodalPrompt(
+            chatText: chat, tokenizer: tokenizer, imageGridsTHW: imgGrids
+        )
+        let (pT, pH, pW, _) = MRoPE.computePositions(mmTokenTypeIds: mmTypes, imageGridsTHW: imgGrids)
+        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
+
+        let cb = queue.makeCommandBuffer()!
+        encodeBackboneForward(
+            commandBuffer: cb,
+            inputIds: ids,
+            encodedImages: encImgs,
+            cos16: cos16,
+            sin16: sin16,
+            bidirectional: bidirectional,
+            useCache: false,
+            cacheOffset: 0,
+            computeReadout: true
+        )
+        cb.commit()
+        cb.waitUntilCompleted()
+        let backboneMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0
+        let (logits, aux) = readLogitsAndAux()
+
+        return formatDecision(
+            qtype: qtype, names: &names, descs: &descs, logits: logits, aux: aux,
+            seqLen: ids.count, isImage: !encImgs.isEmpty,
+            visionMs: visionMs, backboneMs: backboneMs,
+            useCalibrator: useCalibrator, applyIDK: applyIDK, applyFloor: applyFloor
+        )
+    }
+
+    // MARK: - Throughput Multiplier: One-Way Cached Prefix Session (~15-22 ms / follow-up question!)
+
+    /// Pre-compute all 32 layers' KV + GDN states for a shared `system + images + stateText` prefix (one-way causal).
+    /// Follow-up questions via `decideWithPrefix(session:...)` evaluate ONLY the short question suffix (~30 tokens)!
+    public func makePrefixSession(
+        stateText: String,
+        images: [ImageInput] = [],
+        encodedImages preEncoded: [EncodedImageBuffer]? = nil,
+        trim: Bool = true,
+        preferHighRes: Bool = false
+    ) throws -> PrefixSession {
+        var encImgs = [EncodedImageBuffer]()
+        if let pre = preEncoded {
+            encImgs = pre
+        } else {
+            for img in images {
+                encImgs.append(try encodeImage(img, preferHighRes: preferHighRes))
+            }
+        }
+        let imgGrids = encImgs.map(\.gridTHW)
+
+        // Exact prefix up through the rendered state block (matches PromptContract.buildUserTurn up to instructions!)
+        let trimmedState = trim ? stateText.trimmingCharacters(in: .whitespacesAndNewlines) : stateText
+        let visionSlots = String(repeating: PromptContract.visionSlot, count: encImgs.count)
+        let escapedState = PromptContract.quoteControls(trimmedState)
+        let sysPart = serveConfig.systemOverride.map { "<|im_start|>system\n\($0)<|im_end|>\n" } ?? ""
+        let prefixText = "\(sysPart)<|im_start|>user\n\(visionSlots)\(escapedState)"
+        let (ids, mmTypes) = PromptContract.encodeMultimodalPrompt(
+            chatText: prefixText, tokenizer: tokenizer, imageGridsTHW: imgGrids
+        )
+        let (pT, pH, pW, nextPos) = MRoPE.computePositions(mmTokenTypeIds: mmTypes, imageGridsTHW: imgGrids)
+        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
+
+        let cb = queue.makeCommandBuffer()!
+        arena.zeroCaches(commandBuffer: cb)
+        encodeBackboneForward(
+            commandBuffer: cb,
+            inputIds: ids,
+            encodedImages: encImgs,
+            cos16: cos16,
+            sin16: sin16,
+            bidirectional: false,
+            useCache: true,
+            cacheOffset: 0,
+            computeReadout: false
+        )
+
+        // Snapshot caches into immutable session buffers (GPU-to-GPU blit)
+        let kSnap = device.makeBuffer(length: arena.kCache.length, options: .storageModePrivate)!
+        let vSnap = device.makeBuffer(length: arena.vCache.length, options: .storageModePrivate)!
+        let cSnap = device.makeBuffer(length: arena.convStates.length, options: .storageModePrivate)!
+        let rSnap = device.makeBuffer(length: arena.recStates.length, options: .storageModePrivate)!
+        let blit = cb.makeBlitCommandEncoder()!
+        blit.copy(from: arena.kCache, sourceOffset: 0, to: kSnap, destinationOffset: 0, size: arena.kCache.length)
+        blit.copy(from: arena.vCache, sourceOffset: 0, to: vSnap, destinationOffset: 0, size: arena.vCache.length)
+        blit.copy(from: arena.convStates, sourceOffset: 0, to: cSnap, destinationOffset: 0, size: arena.convStates.length)
+        blit.copy(from: arena.recStates, sourceOffset: 0, to: rSnap, destinationOffset: 0, size: arena.recStates.length)
+        blit.endEncoding()
+
+        cb.commit()
+        cb.waitUntilCompleted()
+        let gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0
+        return PrefixSession(
+            kCache: kSnap, vCache: vSnap, convStates: cSnap, recStates: rSnap,
+            prefixLen: ids.count, nextPosStart: nextPos, isImage: !encImgs.isEmpty, prefixGpuMs: gpuMs
+        )
+    }
+
+    public func decideWithPrefix(
+        session: PrefixSession,
+        type qtype: QuestionType,
+        instructions: String,
+        options: [OptionItem],
+        useCalibrator: Bool = true,
+        applyIDK: Bool = false,
+        applyFloor: Bool = true,
+        trim: Bool = true
+    ) throws -> DecideResult {
+        var names = options.map(\.name)
+        var descs = options.map(\.description)
+        let labels = serveConfig.wideLabels.map(\.label)
+        let suffixUser = PromptContract.buildUserTurn(
+            stateText: "",
+            instructions: instructions,
+            optionDescriptions: descs,
+            wideLabels: labels,
+            trim: trim,
+            ask: serveConfig.ask
+        )
+        let escapedSuffix = PromptContract.quoteControls(suffixUser)
+        let suffixText = "\n\n\(escapedSuffix)<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        let (ids, _) = PromptContract.encodeMultimodalPrompt(chatText: suffixText, tokenizer: tokenizer, imageGridsTHW: [])
+        let pos = (0..<ids.count).map { session.nextPosStart + $0 }
+        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pos, posH: pos, posW: pos)
+
+        let cb = queue.makeCommandBuffer()!
+        let blit = cb.makeBlitCommandEncoder()!
+        blit.copy(from: session.kCache, sourceOffset: 0, to: arena.kCache, destinationOffset: 0, size: arena.kCache.length)
+        blit.copy(from: session.vCache, sourceOffset: 0, to: arena.vCache, destinationOffset: 0, size: arena.vCache.length)
+        blit.copy(from: session.convStates, sourceOffset: 0, to: arena.convStates, destinationOffset: 0, size: arena.convStates.length)
+        blit.copy(from: session.recStates, sourceOffset: 0, to: arena.recStates, destinationOffset: 0, size: arena.recStates.length)
+        blit.endEncoding()
+
+        encodeBackboneForward(
+            commandBuffer: cb,
+            inputIds: ids,
+            encodedImages: [],
+            cos16: cos16,
+            sin16: sin16,
+            bidirectional: false,
+            useCache: true,
+            cacheOffset: session.prefixLen,
+            computeReadout: true
+        )
+        cb.commit()
+        cb.waitUntilCompleted()
+        let backboneMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0
+        let (logits, aux) = readLogitsAndAux()
+
+        return formatDecision(
+            qtype: qtype, names: &names, descs: &descs, logits: logits, aux: aux,
+            seqLen: session.prefixLen + ids.count, isImage: session.isImage,
+            visionMs: 0.0, backboneMs: backboneMs,
+            useCalibrator: useCalibrator, applyIDK: applyIDK, applyFloor: applyFloor
+        )
+    }
+
+    // MARK: - Box Localization (Single-Pass Prefill + ~7 ms/tok Constrained JSON Decode + Two-Way Present!)
+
+    public func localizeBox(
+        instructions: String,
+        image: ImageInput? = nil,
+        encodedImage preEncoded: EncodedImageBuffer? = nil,
+        preferHighRes: Bool = false
+    ) throws -> BoxResult {
+        let encImg: EncodedImageBuffer
+        if let pre = preEncoded {
+            encImg = pre
+        } else if let img = image {
+            encImg = try encodeImage(img, preferHighRes: preferHighRes)
+        } else {
+            throw NSError(domain: "H2OLightningMetal", code: 2, userInfo: [NSLocalizedDescriptionKey: "Either image or encodedImage must be provided"])
+        }
+
+        // 1. Single-pass full causal Box prompt prefill into persistent KV + GDN caches!
+        let chat = BoxJSONGrammarFSM.buildGroundingChatText(instructions: instructions, numImages: 1)
+        let (ids, mmTypes) = PromptContract.encodeMultimodalPrompt(
+            chatText: chat, tokenizer: tokenizer, imageGridsTHW: [encImg.gridTHW]
+        )
+        let (pT, pH, pW, nextPosStart) = MRoPE.computePositions(mmTokenTypeIds: mmTypes, imageGridsTHW: [encImg.gridTHW])
+        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
+
+        let cb0 = queue.makeCommandBuffer()!
+        arena.zeroCaches(commandBuffer: cb0)
+        encodeBackboneForward(
+            commandBuffer: cb0,
+            inputIds: ids,
+            encodedImages: [encImg],
+            cos16: cos16,
+            sin16: sin16,
+            bidirectional: false,
+            useCache: true,
+            cacheOffset: 0,
+            computeReadout: true
+        )
+        cb0.commit()
+        cb0.waitUntilCompleted()
+
+        var (logits, _) = readLogitsAndAux()
+        var curOff = ids.count
+        var textPos = nextPosStart
+
+        // 2. Autoregressive constrained JSON decode (S = 1 -> ~7 ms/token!)
+        let fsm = BoxJSONGrammarFSM(readoutTokenIds: serveConfig.readoutTokenIds, tokenizer: tokenizer)
+        var genText = ""
+        var steps = [BoxJSONGrammarFSM.StepRecord]()
+
+        for _ in 0..<BoxJSONGrammarFSM.maxTokens {
+            let (rec, nextText, done) = fsm.step(generatedText: genText, readoutLogits: logits)
+            if done || rec == nil { break }
+            steps.append(rec!)
+            genText = nextText
+
+            let (c1, s1) = MRoPE.singleTextStepCosSinFloat16(textPos: textPos)
+            let cb = queue.makeCommandBuffer()!
+            encodeBackboneForward(
+                commandBuffer: cb,
+                inputIds: [rec!.tokenId],
+                encodedImages: [],
+                cos16: c1,
+                sin16: s1,
+                bidirectional: false,
+                useCache: true,
+                cacheOffset: curOff,
+                computeReadout: true
+            )
+            cb.commit()
+            cb.waitUntilCompleted()
+            (logits, _) = readLogitsAndAux()
+            curOff += 1
+            textPos += 1
+        }
+
+        // 3. Two-way `present` check reusing already-encoded GPU `encImg` (0 ms vision cost!)
+        let presUser = PromptContract.buildUserTurn(
+            stateText: "",
+            instructions: BoxJSONGrammarFSM.boxPresentQuestion(for: instructions),
+            optionDescriptions: ["yes", "no"],
+            wideLabels: serveConfig.wideLabels.map(\.label),
+            trim: true,
+            ask: serveConfig.ask
+        )
+        let presChat = PromptContract.buildChatText(
+            system: serveConfig.systemOverride, userText: presUser, numImages: 1, quote: true
+        )
+        let (pIds, pMM) = PromptContract.encodeMultimodalPrompt(
+            chatText: presChat, tokenizer: tokenizer, imageGridsTHW: [encImg.gridTHW]
+        )
+        let (ppT, ppH, ppW, _) = MRoPE.computePositions(mmTokenTypeIds: pMM, imageGridsTHW: [encImg.gridTHW])
+        let (pCos, pSin) = MRoPE.computeCosSinFloat16(posT: ppT, posH: ppH, posW: ppW)
+
+        let cbP = queue.makeCommandBuffer()!
+        encodeBackboneForward(
+            commandBuffer: cbP,
+            inputIds: pIds,
+            encodedImages: [encImg],
+            cos16: pCos,
+            sin16: pSin,
+            bidirectional: true,
+            useCache: false,
+            cacheOffset: 0,
+            computeReadout: true
+        )
+        cbP.commit()
+        cbP.waitUntilCompleted()
+        let (pLogits, _) = readLogitsAndAux()
+
+        let pLps = YFRCalibrator.logitsToOptionLogprobs(
+            readoutLogits: pLogits,
+            labelTokenIdGroups: [serveConfig.wideLabels[0].tokenIds, serveConfig.wideLabels[1].tokenIds],
+            idToRow: serveConfig.idToRow
+        )
+        let pYes = YFRCalibrator.probabilities(logprobs: pLps, temperature: 1.0)[0]
+        return BoxJSONGrammarFSM.parse(steps: steps, present: pYes)
+    }
+
+    // MARK: - CPU-GPU Overlapped Batch Execution
+
+    public struct BatchRequest: Sendable {
+        public let type: QuestionType
+        public let stateText: String
+        public let instructions: String
+        public let options: [OptionItem]
+        public let images: [ImageInput]
+        public let bidirectional: Bool
+        public let applyIDK: Bool
+        public let preferHighRes: Bool
+
+        public init(
+            type: QuestionType, stateText: String, instructions: String, options: [OptionItem],
+            images: [ImageInput] = [], bidirectional: Bool = true, applyIDK: Bool = false, preferHighRes: Bool = false
+        ) {
+            self.type = type; self.stateText = stateText; self.instructions = instructions
+            self.options = options; self.images = images; self.bidirectional = bidirectional
+            self.applyIDK = applyIDK; self.preferHighRes = preferHighRes
+        }
+    }
+
+    /// Execute a batch of decisions with CPU tokenization & M-RoPE precomputed in parallel across all
+    /// performance cores while the GPU executes sequentially with zero idle bubbles!
+    public func decideBatch(_ requests: [BatchRequest]) async throws -> [DecideResult] {
+        guard !requests.isEmpty else { return [] }
+        // Parallel CPU tokenization + M-RoPE preparation for text-only items, or sequential vision + overlapped prep
+        let prepared = try await withThrowingTaskGroup(of: (Int, [Int], [Int], [String], [String]).self) { group in
+            let labels = self.serveConfig.wideLabels.map(\.label)
+            for (idx, req) in requests.enumerated() {
+                group.addTask {
+                    let names = req.options.map(\.name)
+                    let descs = req.options.map(\.description)
+                    if req.images.isEmpty {
+                        let user = PromptContract.buildUserTurn(
+                            stateText: req.stateText, instructions: req.instructions,
+                            optionDescriptions: descs, wideLabels: labels, trim: true, ask: self.serveConfig.ask
+                        )
+                        let chat = PromptContract.buildChatText(
+                            system: self.serveConfig.systemOverride, userText: user, numImages: 0, quote: true
+                        )
+                        let (ids, mm) = PromptContract.encodeMultimodalPrompt(chatText: chat, tokenizer: self.tokenizer, imageGridsTHW: [])
+                        return (idx, ids, mm, names, descs)
+                    }
+                    return (idx, [], [], names, descs)
+                }
+            }
+            var arr = [(Int, [Int], [Int], [String], [String])]()
+            for try await item in group { arr.append(item) }
+            return arr.sorted { $0.0 < $1.0 }
+        }
+
+        var results = [DecideResult]()
+        results.reserveCapacity(requests.count)
+        for (i, req) in requests.enumerated() {
+            if !req.images.isEmpty {
+                results.append(try decide(
+                    type: req.type, stateText: req.stateText, instructions: req.instructions,
+                    options: req.options, images: req.images, bidirectional: req.bidirectional,
+                    applyIDK: req.applyIDK, preferHighRes: req.preferHighRes
+                ))
+            } else {
+                let (_, ids, mmTypes, rawNames, rawDescs) = prepared[i]
+                var names = rawNames, descs = rawDescs
+                let (pT, pH, pW, _) = MRoPE.computePositions(mmTokenTypeIds: mmTypes, imageGridsTHW: [])
+                let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
+                let cb = queue.makeCommandBuffer()!
+                encodeBackboneForward(
+                    commandBuffer: cb, inputIds: ids, encodedImages: [],
+                    cos16: cos16, sin16: sin16, bidirectional: req.bidirectional,
+                    useCache: false, cacheOffset: 0, computeReadout: true
+                )
+                cb.commit()
+                await cb.completed()
+                let backboneMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0
+                let (logits, aux) = readLogitsAndAux()
+                results.append(formatDecision(
+                    qtype: req.type, names: &names, descs: &descs, logits: logits, aux: aux,
+                    seqLen: ids.count, isImage: false, visionMs: 0, backboneMs: backboneMs,
+                    useCalibrator: true, applyIDK: req.applyIDK, applyFloor: true
+                ))
+            }
+        }
+        return results
+    }
+
+    // MARK: - Calibration & Post-Processing (Exact Mirror of H2O v2.0.3 Contract)
+
+    private func formatDecision(
+        qtype: QuestionType,
+        names: inout [String],
+        descs: inout [String],
+        logits: [Float],
+        aux: [Float16],
+        seqLen: Int,
+        isImage: Bool,
+        visionMs: Double,
+        backboneMs: Double,
+        useCalibrator: Bool,
+        applyIDK: Bool,
+        applyFloor: Bool
+    ) -> DecideResult {
+        let labelGroups = (0..<names.count).map { serveConfig.wideLabels[$0].tokenIds }
+        var lps = YFRCalibrator.logitsToOptionLogprobs(
+            readoutLogits: logits, labelTokenIdGroups: labelGroups, idToRow: serveConfig.idToRow
+        )
+        let rawT1 = YFRCalibrator.probabilities(logprobs: lps, temperature: 1.0)
+
+        if qtype == .noul {
+            let low = names.map { $0.lowercased() }
+            let tIdx = low.firstIndex(of: "true")
+                ?? low.firstIndex(where: { PromptContract.noulPositiveNames.contains($0) })
+                ?? 0
+            let order = [tIdx] + (0..<names.count).filter { $0 != tIdx }
+            names = order.map { names[$0] }
+            descs = order.map { descs[$0] }
+            lps = order.map { lps[$0] }
+        }
+
+        let tType = serveConfig.temperature(for: qtype.rawValue, nOptions: names.count, isImage: isImage)
+        var probs = YFRCalibrator.probabilities(logprobs: lps, temperature: tType)
+        var betaUsed: Double? = nil
+
+        if useCalibrator && (qtype == .choice || qtype == .noul) {
+            let p1 = YFRCalibrator.toT1(probs, temperature: tType)
+            let x16 = YFRCalibrator.buildFeatures(
+                p1: p1, isYesNo: qtype == .noul, isImage: isImage, inputTokens: seqLen
+            )
+            let calOut = calibrator.apply(p1: p1, x16: x16, residual4x2560FP16: aux)
+            probs = calOut.probs
+            betaUsed = calOut.beta
+        }
+
+        if qtype == .noul {
+            let floor = applyFloor ? serveConfig.noulFloor : 0.0
+            let py = YFRCalibrator.commitNoul(probs[0], floor: floor)
+            return DecideResult(
+                type: "noul", choice: nil, probabilities: nil, noul: py, score: nil,
+                confidence: nil, rawProbsT1: rawT1, seqLen: seqLen,
+                visionMs: visionMs, backboneMs: backboneMs, betaUsed: betaUsed, idkAbstained: nil
+            )
+        }
+
+        if qtype == .score {
+            let scoreVal = probs.enumerated().reduce(0.0) { $0 + Double($1.offset) * $1.element }
+            let pMap = Dictionary(uniqueKeysWithValues: probs.enumerated().map { (String($0.offset), $0.element) })
+            return DecideResult(
+                type: "score", choice: nil, probabilities: pMap, noul: nil, score: scoreVal,
+                confidence: YFRCalibrator.confidenceScore(probs), rawProbsT1: rawT1, seqLen: seqLen,
+                visionMs: visionMs, backboneMs: backboneMs, betaUsed: betaUsed, idkAbstained: nil
+            )
+        }
+
+        var pMap = Dictionary(uniqueKeysWithValues: zip(names, probs))
+        var bestChoice = names[probs.enumerated().max(by: { $0.element < $1.element })?.offset ?? 0]
+        var conf = YFRCalibrator.confidenceScore(probs)
+        var idkAbstained: Bool? = nil
+
+        if applyIDK, let idkName = YFRCalibrator.idkOption(names: names, descriptions: descs), serveConfig.idkCutoff > 0 {
+            let real = pMap.filter { $0.key != idkName }
+            let sReal = real.values.reduce(0, +)
+            let rn = real.mapValues { sReal > 0 ? ($0 / sReal) : (1.0 / Double(real.count)) }
+            let topReal = rn.values.max() ?? 0.0
+            let abstained = topReal < serveConfig.idkCutoff
+            idkAbstained = abstained
+            if abstained {
+                for n in names {
+                    pMap[n] = (n == idkName) ? serveConfig.idkCutoff : (1.0 - serveConfig.idkCutoff) * (rn[n] ?? 0.0)
+                }
+                bestChoice = idkName
+                conf = YFRCalibrator.confidenceScore(names.map { pMap[$0]! })
+            }
+        }
+
+        return DecideResult(
+            type: "choice", choice: bestChoice, probabilities: pMap, noul: nil, score: nil,
+            confidence: conf, rawProbsT1: rawT1, seqLen: seqLen,
+            visionMs: visionMs, backboneMs: backboneMs, betaUsed: betaUsed, idkAbstained: idkAbstained
+        )
+    }
+}

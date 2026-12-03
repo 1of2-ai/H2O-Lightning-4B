@@ -132,16 +132,17 @@ kernel void flash_attn2_backbone(
 
     uint q_idx;
     uint out_row;
+    bool validQ;
     if (p.lastTokenOnly != 0) {
-        if (tgid.x > 0u || simd_id > 0u) return;
+        if (tgid.x > 0u) return;
         q_idx = p.S - 1u;
         out_row = 0u;
+        validQ = (simd_id == 0u);
     } else {
         q_idx = tgid.x * 4u + simd_id;
         out_row = q_idx;
+        validQ = (q_idx < p.S);
     }
-
-    const bool validQ = (q_idx < p.S);
     const uint q_abs = p.cacheOffset + q_idx;
     const uint kv_limit = (p.isBidirectional != 0) ? p.kvLen : min(p.kvLen, q_abs + 1u);
     const uint tg_max_kv = (p.isBidirectional != 0)

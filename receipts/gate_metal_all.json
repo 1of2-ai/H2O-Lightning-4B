@@ -1,0 +1,314 @@
+{
+  "backend": "metal",
+  "weights": "exports/metal/h2o_lightning_4b_q4q8.h2ometal",
+  "init_ms": 662.51,
+  "mmap_ms": 25.49,
+  "wall_seconds_all_22_items": 16.47,
+  "repeat_bit_equal": true,
+  "g2_probe": {
+    "sep": 0.22698,
+    "drift_raw": 0.015567,
+    "drift_yfr": 0.01643,
+    "passed": true
+  },
+  "splits": {
+    "dev": {
+      "decide_count": 10,
+      "argmax_matches": 10,
+      "mean_raw_dp": 0.005834,
+      "max_raw_dp": 0.023857,
+      "mean_yfr_dp": 0.005702,
+      "max_yfr_dp": 0.034316,
+      "box_count": 2,
+      "box_all_valid_json": true,
+      "box_mean_iou_vs_oracle": 0.977,
+      "box_mean_iou_vs_gt": 0.9677,
+      "box_absent_max_present": null,
+      "decide_records": [
+        {
+          "id": "dev_t_choice_ops",
+          "seq_len": 107,
+          "match": true,
+          "raw_dp": 0.002323249812627215,
+          "yfr_dp": 0.001410864973265924,
+          "vision_ms": 0,
+          "backbone_ms": 127.88
+        },
+        {
+          "id": "dev_t_noul_outage",
+          "seq_len": 100,
+          "match": true,
+          "raw_dp": 0.004034389675767636,
+          "yfr_dp": 0.0,
+          "vision_ms": 0,
+          "backbone_ms": 112.12
+        },
+        {
+          "id": "dev_t_score_urgency",
+          "seq_len": 99,
+          "match": true,
+          "raw_dp": 0.0238570868506367,
+          "yfr_dp": 0.0343156412767705,
+          "vision_ms": 0,
+          "backbone_ms": 111.64
+        },
+        {
+          "id": "dev_t_wide40",
+          "seq_len": 601,
+          "match": true,
+          "raw_dp": 0.0030387747296838352,
+          "yfr_dp": 0.005819091487387684,
+          "vision_ms": 0,
+          "backbone_ms": 518.53
+        },
+        {
+          "id": "dev_t_idk_unanswerable",
+          "seq_len": 125,
+          "match": true,
+          "raw_dp": 0.0049935760808007545,
+          "yfr_dp": 0.0030041521666420296,
+          "vision_ms": 0,
+          "backbone_ms": 120.35
+        },
+        {
+          "id": "dev_t_control_escape",
+          "seq_len": 152,
+          "match": true,
+          "raw_dp": 0.009409157558656678,
+          "yfr_dp": 0.009231344602787954,
+          "vision_ms": 0,
+          "backbone_ms": 154.35
+        },
+        {
+          "id": "dev_t_long_2k",
+          "seq_len": 2681,
+          "match": true,
+          "raw_dp": 0.0006022064757071899,
+          "yfr_dp": 2.776916236890692e-05,
+          "vision_ms": 0,
+          "backbone_ms": 2354.45
+        },
+        {
+          "id": "dev_v_desktop_16x9",
+          "seq_len": 627,
+          "match": true,
+          "raw_dp": 0.001497902642482788,
+          "yfr_dp": 0.0002459059372524517,
+          "vision_ms": 165.25,
+          "backbone_ms": 524.14
+        },
+        {
+          "id": "dev_v_receipt_9x16",
+          "seq_len": 625,
+          "match": true,
+          "raw_dp": 0.007231140306661943,
+          "yfr_dp": 0.002308765608421748,
+          "vision_ms": 164.53,
+          "backbone_ms": 522.26
+        },
+        {
+          "id": "dev_v_multi4_images",
+          "seq_len": 885,
+          "match": true,
+          "raw_dp": 0.0013543861277275984,
+          "yfr_dp": 0.0006534482440502757,
+          "vision_ms": 216.7,
+          "backbone_ms": 739.07
+        }
+      ],
+      "box_records": [
+        {
+          "id": "dev_box_desktop_btn",
+          "valid_json": true,
+          "box": {
+            "bottom": 0.812,
+            "left": 0.667,
+            "right": 0.893,
+            "top": 0.708
+          },
+          "oracle_box": {
+            "left": 0.667,
+            "top": 0.705,
+            "right": 0.893,
+            "bottom": 0.814
+          },
+          "iou_vs_oracle": 0.9541,
+          "iou_vs_gt": 0.9604,
+          "present": 0.9911,
+          "oracle_present": 0.9935,
+          "confidence": 0.9992,
+          "total_ms": 1447.96
+        },
+        {
+          "id": "dev_box_receipt_badge",
+          "valid_json": true,
+          "box": {
+            "bottom": 0.922,
+            "left": 0.133,
+            "right": 0.867,
+            "top": 0.825
+          },
+          "oracle_box": {
+            "left": 0.133,
+            "top": 0.825,
+            "right": 0.867,
+            "bottom": 0.922
+          },
+          "iou_vs_oracle": 1.0,
+          "iou_vs_gt": 0.975,
+          "present": 0.9825,
+          "oracle_present": 0.9844,
+          "confidence": 0.9985,
+          "total_ms": 1446.93
+        }
+      ]
+    },
+    "heldout": {
+      "decide_count": 7,
+      "argmax_matches": 7,
+      "mean_raw_dp": 0.003575,
+      "max_raw_dp": 0.007283,
+      "mean_yfr_dp": 0.002565,
+      "max_yfr_dp": 0.005868,
+      "box_count": 3,
+      "box_all_valid_json": true,
+      "box_mean_iou_vs_oracle": 0.99,
+      "box_mean_iou_vs_gt": 0.9648,
+      "box_absent_max_present": 0.043,
+      "decide_records": [
+        {
+          "id": "ho_t_choice_policy",
+          "seq_len": 140,
+          "match": true,
+          "raw_dp": 0.007282728857137877,
+          "yfr_dp": 0.003540902092883158,
+          "vision_ms": 0,
+          "backbone_ms": 151.4
+        },
+        {
+          "id": "ho_t_noul_custom",
+          "seq_len": 93,
+          "match": true,
+          "raw_dp": 0.001324806094998035,
+          "yfr_dp": 0.0014673574727969152,
+          "vision_ms": 0,
+          "backbone_ms": 110.15
+        },
+        {
+          "id": "ho_t_score_risk",
+          "seq_len": 104,
+          "match": true,
+          "raw_dp": 0.0047474382538832405,
+          "yfr_dp": 0.005868367839963806,
+          "vision_ms": 0,
+          "backbone_ms": 113.65
+        },
+        {
+          "id": "ho_t_math_logic",
+          "seq_len": 121,
+          "match": true,
+          "raw_dp": 0.004607619780773176,
+          "yfr_dp": 0.002193531923717962,
+          "vision_ms": 0,
+          "backbone_ms": 118.73
+        },
+        {
+          "id": "ho_v_desktop_16x9",
+          "seq_len": 598,
+          "match": true,
+          "raw_dp": 0.0030916624956736083,
+          "yfr_dp": 0.0010400355443942397,
+          "vision_ms": 164.76,
+          "backbone_ms": 519.73
+        },
+        {
+          "id": "ho_v_invoice_9x16",
+          "seq_len": 618,
+          "match": true,
+          "raw_dp": 0.003011780803516717,
+          "yfr_dp": 0.002148866950258843,
+          "vision_ms": 164.7,
+          "backbone_ms": 524.09
+        },
+        {
+          "id": "ho_v_multi2_compare",
+          "seq_len": 487,
+          "match": true,
+          "raw_dp": 0.0009605619916593922,
+          "yfr_dp": 0.0016927206530913397,
+          "vision_ms": 108.41,
+          "backbone_ms": 410.16
+        }
+      ],
+      "box_records": [
+        {
+          "id": "ho_box_enable_2fa",
+          "valid_json": true,
+          "box": {
+            "bottom": 0.778,
+            "left": 0.114,
+            "right": 0.336,
+            "top": 0.667
+          },
+          "oracle_box": {
+            "left": 0.114,
+            "top": 0.667,
+            "right": 0.336,
+            "bottom": 0.778
+          },
+          "iou_vs_oracle": 1.0,
+          "iou_vs_gt": 0.9407,
+          "present": 0.9903,
+          "oracle_present": 0.9934,
+          "confidence": 0.9954,
+          "total_ms": 1444.63
+        },
+        {
+          "id": "ho_box_refund_badge",
+          "valid_json": true,
+          "box": {
+            "bottom": 0.922,
+            "left": 0.136,
+            "right": 0.864,
+            "top": 0.824
+          },
+          "oracle_box": {
+            "left": 0.136,
+            "top": 0.824,
+            "right": 0.864,
+            "bottom": 0.924
+          },
+          "iou_vs_oracle": 0.98,
+          "iou_vs_gt": 0.989,
+          "present": 0.9818,
+          "oracle_present": 0.9842,
+          "confidence": 0.9991,
+          "total_ms": 1454.09
+        },
+        {
+          "id": "ho_box_absent_target",
+          "valid_json": true,
+          "box": {
+            "bottom": 1,
+            "left": 0,
+            "right": 1,
+            "top": 0
+          },
+          "oracle_box": {
+            "left": 0.0,
+            "top": 0.0,
+            "right": 1.0,
+            "bottom": 1.0
+          },
+          "iou_vs_oracle": 1.0,
+          "iou_vs_gt": null,
+          "present": 0.043,
+          "oracle_present": 0.0342,
+          "confidence": 0.8952,
+          "total_ms": 816.35
+        }
+      ]
+    }
+  },
+  "passed": true
+}

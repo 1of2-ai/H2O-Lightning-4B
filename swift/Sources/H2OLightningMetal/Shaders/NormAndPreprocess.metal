@@ -165,11 +165,12 @@ kernel void vit_layernorm_fp32_to_fp16(
         s += v[k];
     }
 
-    threadgroup float smem[8];
+    threadgroup float smem_m[8];
+    threadgroup float smem_v[8];
     float s32 = simd_sum(s);
-    if (lane == 0u) smem[simd_id] = s32;
+    if (lane == 0u) smem_m[simd_id] = s32;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = (smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7]) * (1.0f / 1024.0f);
+    float mean = (smem_m[0] + smem_m[1] + smem_m[2] + smem_m[3] + smem_m[4] + smem_m[5] + smem_m[6] + smem_m[7]) * (1.0f / 1024.0f);
 
     float sq = 0.0f;
     #pragma clang loop unroll(full)
@@ -178,9 +179,9 @@ kernel void vit_layernorm_fp32_to_fp16(
         sq += v[k] * v[k];
     }
     float sq32 = simd_sum(sq);
-    if (lane == 0u) smem[simd_id] = sq32;
+    if (lane == 0u) smem_v[simd_id] = sq32;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float var = (smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7]) * (1.0f / 1024.0f);
+    float var = (smem_v[0] + smem_v[1] + smem_v[2] + smem_v[3] + smem_v[4] + smem_v[5] + smem_v[6] + smem_v[7]) * (1.0f / 1024.0f);
     float inv = rsqrt(var + p.eps);
 
     #pragma clang loop unroll(full)

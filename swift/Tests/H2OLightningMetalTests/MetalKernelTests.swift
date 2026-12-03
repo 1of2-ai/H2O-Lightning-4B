@@ -642,4 +642,28 @@ struct MetalKernelTests {
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         }
     }
+
+    // 8. Phase M2 Gate M-G1: Run MetalVisionEncoder across all 6 buckets on real desktop_16x9.png & dump for HF FP32 check
+    @Test func visionEncoderAll6BucketsBenchmarkAndDump() throws {
+        let store = try MetalWeightStore(
+            url: Self.repoRoot.appendingPathComponent("exports/metal/h2o_lightning_4b_q4q8.h2ometal"),
+            device: Self.device
+        )
+        let encoder = try MetalVisionEncoder(device: Self.device, queue: Self.queue, store: store, pipelines: Self.pipelines)
+        let imgURL = Self.repoRoot.appendingPathComponent("work/fixtures/images/dev_checkout_ui.png")
+        let decoded = try ImagePreprocess.loadRGB(from: imgURL)
+        let outDir = Self.repoRoot.appendingPathComponent("work/metal_vis_dump")
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        for bucket in VisionBucket.allBuckets {
+            // Warmup + timed run
+            _ = try encoder.encode(rgb: decoded.rgb, width: decoded.width, height: decoded.height, bucket: bucket)
+            let dbgDir = (bucket == .p544x960) ? outDir : nil
+            let enc = try encoder.encode(rgb: decoded.rgb, width: decoded.width, height: decoded.height, bucket: bucket, debugDumpDir: dbgDir)
+            let count = bucket.numTokens * 2560
+            let data = Data(bytes: enc.buffer.contents(), count: count * 2)
+            try data.write(to: outDir.appendingPathComponent("\(bucket.name).f16"))
+            print("[M-G1] MetalVisionEncoder \(bucket.name) (N=\(bucket.numPatches), T=\(bucket.numTokens)): \(String(format: "%.2f", enc.gpuMs)) ms GPU")
+        }
+    }
 }
