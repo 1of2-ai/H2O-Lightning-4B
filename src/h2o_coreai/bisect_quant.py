@@ -62,8 +62,12 @@ def estimate_backbone_bytes(model: H2ODynamicBackbone) -> dict[str, float]:
     for name, mod in model.core.named_modules():
         if not isinstance(mod, torch.nn.Linear):
             continue
-        fq = getattr(mod, "weight_fake_quantizer", None) or getattr(mod, "weight_fake_quant", None)
-        if fq is not None and hasattr(fq, "lut") and fq.lut is not None:
+        fq = None
+        for sub in mod.modules():
+            if sub is not mod and hasattr(sub, "lut") and sub.lut is not None:
+                fq = sub
+                break
+        if fq is not None:
             lut = fq.lut
             n_entries = int(lut.shape[-2]) if lut.ndim >= 2 else int(lut.shape[-1])
             nbits = int(round(np.log2(n_entries)))
@@ -109,6 +113,7 @@ def main() -> None:
     ap.add_argument("--oracle-json", default="work/fixtures/oracle_bf16.json")
     ap.add_argument("--oracle-residuals", default="work/fixtures/oracle_bf16_residuals.npz")
     ap.add_argument("--emb-fp16", action="store_true")
+    ap.add_argument("--max-seq", type=int, default=1200, help="Skip eager items longer than max-seq (tested on compiled AOT instead)")
     ap.add_argument("--device", default="mps")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
@@ -227,6 +232,9 @@ def main() -> None:
         if item["kind"] != "decide":
             continue
         oref = oracle_by_id[item["id"]]
+        if oref["seq_len"] > args.max_seq:
+            print(f"  [dev | {item['id']:24s}] skipped in eager sweep (seq={oref['seq_len']} > {args.max_seq})", flush=True)
+            continue
         images = [
             (
                 Image.open(fixtures_dir / (entry["path"] if isinstance(entry, dict) else entry)).convert("RGB"),
