@@ -604,12 +604,13 @@ struct MetalKernelTests {
         let bufVB = Self.makeEmptyBuf(bytes: 4096 * 1024 * 2)
         let bufVBias = Self.makeEmptyBuf(bytes: 4096 * 4)
         let bufVOut = Self.makeEmptyBuf(bytes: 2040 * 4096 * 4)
+        let bufVOut16 = Self.makeEmptyBuf(bytes: 2040 * 4096 * 2)
         var pVit = GemmParams(M: 2040, N: 4096, K: 1024, epilogueMode: 1)
         bench("gemm_fp16_vit(2040x4096)", flops: 2.0 * 2040.0 * 4096.0 * 1024.0, bytes: Double(4096 * 1024 * 2)) { enc in
             enc.setComputePipelineState(Self.pipelines.gemmFP16MPP)
             enc.setBuffer(bufVA, offset: 0, index: 0); enc.setBuffer(bufVB, offset: 0, index: 1)
             enc.setBuffer(bufVBias, offset: 0, index: 2); enc.setBuffer(bufVOut, offset: 0, index: 3)
-            enc.setBuffer(bufVOut, offset: 0, index: 4); enc.setBuffer(bufOut, offset: 0, index: 5)
+            enc.setBuffer(bufVOut, offset: 0, index: 4); enc.setBuffer(bufVOut16, offset: 0, index: 5)
             enc.setBytes(&pVit, length: MemoryLayout<GemmParams>.stride, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: (4096 + 63) / 64, height: (2040 + 63) / 64, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))

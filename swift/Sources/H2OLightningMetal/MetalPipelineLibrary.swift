@@ -20,19 +20,32 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
 
     // QuantMatMul.metal
     public let gemmFP16MPP: MTLComputePipelineState
+    public let gemmFP16MPPM128: MTLComputePipelineState
     public let gemmFP16NarrowMPP: MTLComputePipelineState
     public let qmmInt8G32: MTLComputePipelineState
+    public let qmmInt8G32M128: MTLComputePipelineState
     public let qmmInt8G32M32: MTLComputePipelineState
     public let qmmInt8G32M16: MTLComputePipelineState
     public let qmmUInt4G32: MTLComputePipelineState
+    public let qmmUInt4G32M128: MTLComputePipelineState
     public let qmmUInt4G32M32: MTLComputePipelineState
     public let qmmUInt4G32M16: MTLComputePipelineState
     public let qmmSwiGLUInt8G32: MTLComputePipelineState
+    public let qmmSwiGLUInt8G32M128: MTLComputePipelineState
     public let qmmSwiGLUInt8G32M32: MTLComputePipelineState
     public let qmmSwiGLUInt8G32M16: MTLComputePipelineState
     public let qmmSwiGLUUInt4G32: MTLComputePipelineState
+    public let qmmSwiGLUUInt4G32M128: MTLComputePipelineState
     public let qmmSwiGLUUInt4G32M32: MTLComputePipelineState
     public let qmmSwiGLUUInt4G32M16: MTLComputePipelineState
+    public let qmmInt8G32NAX: MTLComputePipelineState
+    public let qmmInt8G32NAXM128: MTLComputePipelineState
+    public let qmmUInt4G32NAX: MTLComputePipelineState
+    public let qmmUInt4G32NAXM128: MTLComputePipelineState
+    public let qmmSwiGLUInt8G32NAX: MTLComputePipelineState
+    public let qmmSwiGLUInt8G32NAXM128: MTLComputePipelineState
+    public let qmmSwiGLUUInt4G32NAX: MTLComputePipelineState
+    public let qmmSwiGLUUInt4G32NAXM128: MTLComputePipelineState
     public let qmvInt8G32: MTLComputePipelineState
     public let qmvUInt4G32: MTLComputePipelineState
     public let qmvSwiGLUInt8G32: MTLComputePipelineState
@@ -45,12 +58,15 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     public let gdnL2NormAndGates: MTLComputePipelineState
     public let gdnChunkWYPrepare: MTLComputePipelineState
     public let gdnChunkRecurrence: MTLComputePipelineState
+    public let gdnChunkWYPrepareMPP: MTLComputePipelineState
+    public let gdnChunkRecurrenceMPP: MTLComputePipelineState
     public let gdnStepDecode: MTLComputePipelineState
     public let gdnGatedRMSNorm: MTLComputePipelineState
 
     // FlashAttention.metal
     public let attnQKNormMRoPEScatter: MTLComputePipelineState
     public let flashAttn2Backbone: MTLComputePipelineState
+    public let flashAttn2BackboneLowReg: MTLComputePipelineState
     public let flashAttnDecodeGQA: MTLComputePipelineState
     public let flashAttnDecodeSplitKPart: MTLComputePipelineState
     public let flashAttnDecodeSplitKReduce: MTLComputePipelineState
@@ -67,6 +83,9 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     public let bicubicVertPackPillow: MTLComputePipelineState
 
     public init(device: MTLDevice) throws {
+        guard device.supportsFamily(.metal4) else {
+            throw MetalDeviceProfile.ProfileError.metal4Unsupported(device.name)
+        }
         self.device = device
         guard let url = Bundle.module.url(forResource: "H2OLightningShaders", withExtension: "metallib") else {
             throw PipelineError.metallibNotFound
@@ -82,19 +101,32 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         }
 
         self.gemmFP16MPP = try makePSO("gemm_fp16_mpp")
+        self.gemmFP16MPPM128 = try makePSO("gemm_fp16_mpp_m128")
         self.gemmFP16NarrowMPP = try makePSO("gemm_fp16_narrow_mpp")
         self.qmmInt8G32 = try makePSO("qmm_int8_g32")
+        self.qmmInt8G32M128 = try makePSO("qmm_int8_g32_m128")
         self.qmmInt8G32M32 = try makePSO("qmm_int8_g32_m32")
         self.qmmInt8G32M16 = try makePSO("qmm_int8_g32_m16")
         self.qmmUInt4G32 = try makePSO("qmm_uint4_g32")
+        self.qmmUInt4G32M128 = try makePSO("qmm_uint4_g32_m128")
         self.qmmUInt4G32M32 = try makePSO("qmm_uint4_g32_m32")
         self.qmmUInt4G32M16 = try makePSO("qmm_uint4_g32_m16")
         self.qmmSwiGLUInt8G32 = try makePSO("qmm_swiglu_int8_g32")
+        self.qmmSwiGLUInt8G32M128 = try makePSO("qmm_swiglu_int8_g32_m128")
         self.qmmSwiGLUInt8G32M32 = try makePSO("qmm_swiglu_int8_g32_m32")
         self.qmmSwiGLUInt8G32M16 = try makePSO("qmm_swiglu_int8_g32_m16")
         self.qmmSwiGLUUInt4G32 = try makePSO("qmm_swiglu_uint4_g32")
+        self.qmmSwiGLUUInt4G32M128 = try makePSO("qmm_swiglu_uint4_g32_m128")
         self.qmmSwiGLUUInt4G32M32 = try makePSO("qmm_swiglu_uint4_g32_m32")
         self.qmmSwiGLUUInt4G32M16 = try makePSO("qmm_swiglu_uint4_g32_m16")
+        self.qmmInt8G32NAX = try makePSO("qmm_int8_g32_nax")
+        self.qmmInt8G32NAXM128 = try makePSO("qmm_int8_g32_nax_m128")
+        self.qmmUInt4G32NAX = try makePSO("qmm_uint4_g32_nax")
+        self.qmmUInt4G32NAXM128 = try makePSO("qmm_uint4_g32_nax_m128")
+        self.qmmSwiGLUInt8G32NAX = try makePSO("qmm_swiglu_int8_g32_nax")
+        self.qmmSwiGLUInt8G32NAXM128 = try makePSO("qmm_swiglu_int8_g32_nax_m128")
+        self.qmmSwiGLUUInt4G32NAX = try makePSO("qmm_swiglu_uint4_g32_nax")
+        self.qmmSwiGLUUInt4G32NAXM128 = try makePSO("qmm_swiglu_uint4_g32_nax_m128")
         self.qmvInt8G32 = try makePSO("qmv_int8_g32")
         self.qmvUInt4G32 = try makePSO("qmv_uint4_g32")
         self.qmvSwiGLUInt8G32 = try makePSO("qmv_swiglu_int8_g32")
@@ -106,11 +138,14 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         self.gdnL2NormAndGates = try makePSO("gdn_l2norm_and_gates")
         self.gdnChunkWYPrepare = try makePSO("gdn_chunk_wy_prepare")
         self.gdnChunkRecurrence = try makePSO("gdn_chunk_recurrence")
+        self.gdnChunkWYPrepareMPP = try makePSO("gdn_chunk_wy_prepare_mpp")
+        self.gdnChunkRecurrenceMPP = try makePSO("gdn_chunk_recurrence_mpp")
         self.gdnStepDecode = try makePSO("gdn_step_decode")
         self.gdnGatedRMSNorm = try makePSO("gdn_gated_rmsnorm")
 
         self.attnQKNormMRoPEScatter = try makePSO("attn_qknorm_mrope_scatter")
         self.flashAttn2Backbone = try makePSO("flash_attn2_backbone")
+        self.flashAttn2BackboneLowReg = try makePSO("flash_attn2_backbone_lowreg")
         self.flashAttnDecodeGQA = try makePSO("flash_attn_decode_gqa")
         self.flashAttnDecodeSplitKPart = try makePSO("flash_attn_decode_splitk_part")
         self.flashAttnDecodeSplitKReduce = try makePSO("flash_attn_decode_splitk_reduce")

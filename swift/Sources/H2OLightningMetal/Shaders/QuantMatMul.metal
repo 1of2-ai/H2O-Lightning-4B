@@ -42,63 +42,63 @@ struct QmmParams {
 };
 
 // ============================================================================
-// 1. Dense FP16 -> FP32 MPP MatMul (`BM=64, BN=64`, dynamic K -> MPP internal K-tiling!)
-//    Grid: (ceil(N/64), ceil(M/64), 1), threadgroup: (128, 1, 1) (4 SIMD-groups)
+// 1. Dense FP16 -> FP32 MPP MatMul (`BM in {64, 128}, BN=64`, dynamic K -> MPP internal K-tiling!)
+//    Grid: (ceil(N/64), ceil(M/BM), 1), threadgroup: (128, 1, 1) (4 SIMD-groups)
 // ============================================================================
-kernel void gemm_fp16_mpp(
-    device half* A [[buffer(0)]],
-    device half* B [[buffer(1)]],
-    const device float* bias [[buffer(2)]],
-    const device float* resid [[buffer(3)]],
-    device float* out_fp32 [[buffer(4)]],
-    device half* out_fp16 [[buffer(5)]],
-    constant GemmParams& p [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]])
-{
-    const int M = (int)p.M;
-    const int N = (int)p.N;
-    const int K = (int)p.K;
-    const int m0 = (int)tgid.y * 64;
-    const int n0 = (int)tgid.x * 64;
-    if (m0 >= M || n0 >= N) return;
-
-    constexpr auto desc = matmul2d_descriptor(
-        64, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply
-    );
-    matmul2d<desc, execution_simdgroups<4>> op;
-
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M));
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(K, N));
-
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    auto sA = tA.slice(0, m0);
-    auto sB = tB.slice(0, n0);
-    op.run(sA, sB, cT);
-
-    const uint mode = p.epilogueMode;
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (!cT.is_valid_element(i)) continue;
-        auto idx = cT.get_multidimensional_index(i);
-        int n = n0 + (int)idx[0];
-        int m = m0 + (int)idx[1];
-        if (m < M && n < N) {
-            float v = cT[i];
-            if (mode <= 4) v += bias[n];
-            if (mode == 1) {
-                out_fp16[m * N + n] = half(gelu_tanh(v));
-            } else if (mode == 2) {
-                out_fp32[m * N + n] = resid[m * N + n] + v;
-            } else if (mode == 3) {
-                out_fp16[m * N + n] = half(gelu_exact(v));
-            } else if (mode == 4 || mode == 6) {
-                out_fp16[m * N + n] = half(v);
-            } else {
-                out_fp32[m * N + n] = v;
-            }
-        }
-    }
+#define DEFINE_GEMM_FP16_MPP(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    device half* B [[buffer(1)]], \
+    const device float* bias [[buffer(2)]], \
+    const device float* resid [[buffer(3)]], \
+    device float* out_fp32 [[buffer(4)]], \
+    device half* out_fp16 [[buffer(5)]], \
+    constant GemmParams& p [[buffer(6)]], \
+    uint2 tgid [[threadgroup_position_in_grid]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(K, N)); \
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \
+    auto sA = tA.slice(0, m0); \
+    auto sB = tB.slice(0, n0); \
+    op.run(sA, sB, cT); \
+    const uint mode = p.epilogueMode; \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { \
+        if (!cT.is_valid_element(i)) continue; \
+        auto idx = cT.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            float v = cT[i]; \
+            if (mode <= 4) v += bias[n]; \
+            if (mode == 1) { \
+                out_fp16[m * N + n] = half(gelu_tanh(v)); \
+            } else if (mode == 2) { \
+                out_fp32[m * N + n] = resid[m * N + n] + v; \
+            } else if (mode == 3) { \
+                out_fp16[m * N + n] = half(gelu_exact(v)); \
+            } else if (mode == 4 || mode == 6) { \
+                out_fp16[m * N + n] = half(v); \
+            } else { \
+                out_fp32[m * N + n] = v; \
+            } \
+        } \
+    } \
 }
+
+DEFINE_GEMM_FP16_MPP(gemm_fp16_mpp,      64)
+DEFINE_GEMM_FP16_MPP(gemm_fp16_mpp_m128, 128)
 
 // ============================================================================
 // 1b. Narrow-N Dense FP16 MPP MatMul (`BM=16, BN=16`, 1 SIMD-group) for GDN a/b (N=64)!
@@ -219,9 +219,10 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_QMM_INT8(qmm_int8_g32,     64)
-DEFINE_QMM_INT8(qmm_int8_g32_m32, 32)
-DEFINE_QMM_INT8(qmm_int8_g32_m16, 16)
+DEFINE_QMM_INT8(qmm_int8_g32_m128, 128)
+DEFINE_QMM_INT8(qmm_int8_g32,       64)
+DEFINE_QMM_INT8(qmm_int8_g32_m32,   32)
+DEFINE_QMM_INT8(qmm_int8_g32_m16,   16)
 
 // ============================================================================
 // 3. Adaptive Quantized UInt4 (group_size=32) MPP MatMul (`BM in {64, 32, 16}, BN=64, BK=64`)
@@ -301,9 +302,10 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_QMM_UINT4(qmm_uint4_g32,     64)
-DEFINE_QMM_UINT4(qmm_uint4_g32_m32, 32)
-DEFINE_QMM_UINT4(qmm_uint4_g32_m16, 16)
+DEFINE_QMM_UINT4(qmm_uint4_g32_m128, 128)
+DEFINE_QMM_UINT4(qmm_uint4_g32,       64)
+DEFINE_QMM_UINT4(qmm_uint4_g32_m32,   32)
+DEFINE_QMM_UINT4(qmm_uint4_g32_m16,   16)
 
 // ============================================================================
 // 4. Adaptive Fused SwiGLU MLP (`BM in {64, 32, 16}, BN=64, BK=64`)
@@ -386,9 +388,10 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32,     64)
-DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32_m32, 32)
-DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32_m16, 16)
+DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32_m128, 128)
+DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32,       64)
+DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32_m32,   32)
+DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32_m16,   16)
 
 #define DEFINE_QMM_SWIGLU_UINT4(NAME, BM) \
 kernel void NAME( \
@@ -474,9 +477,303 @@ kernel void NAME( \
     } \
 }
 
-DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32,     64)
-DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32_m32, 32)
-DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32_m16, 16)
+DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32_m128, 128)
+DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32,       64)
+DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32_m32,   32)
+DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32_m16,   16)
+
+// ============================================================================
+// 4b. M5 (Apple10) & M6 (Apple11) NAX Native Quantized MPP Kernels (`BK=32`)
+//     ZERO manual ALU dequantization, ZERO threadgroup bTile[64*64]!
+//     Consumes device `int8_t` and packed `uint4b_format` directly in NAX hardware!
+// ============================================================================
+#define DEFINE_QMM_INT8_NAX(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    device int8_t* Wq [[buffer(1)]], \
+    const device half* Scales [[buffer(2)]], \
+    const device half* Resid [[buffer(3)]], \
+    device half* Out [[buffer(4)]], \
+    constant QmmParams& p [[buffer(5)]], \
+    uint2 tgid [[threadgroup_position_in_grid]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int nGroups = K >> 5; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tW(Wq, dextents<int32_t, 2>(K, N)); \
+    auto cAcc = op.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) { \
+        if (cAcc.is_valid_element(i)) cAcc[i] = 0.0f; \
+    } \
+    for (int g = 0; g < nGroups; ++g) { \
+        auto sA = tA.slice(g << 5, m0); \
+        auto sW = tW.slice(g << 5, n0); \
+        auto cTmp = op.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>(); \
+        op.run(sA, sW, cTmp); \
+        _Pragma("clang loop unroll(full)") \
+        for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) { \
+            if (!cAcc.is_valid_element(i)) continue; \
+            auto idx = cAcc.get_multidimensional_index(i); \
+            int n = n0 + (int)idx[0]; \
+            if (n < N) { \
+                cAcc[i] = fma(cTmp[i], float(Scales[n * nGroups + g]), cAcc[i]); \
+            } \
+        } \
+    } \
+    const bool addRes = (p.addResidual != 0); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) { \
+        if (!cAcc.is_valid_element(i)) continue; \
+        auto idx = cAcc.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            float v = cAcc[i]; \
+            if (addRes) v += float(Resid[m * N + n]); \
+            Out[m * N + n] = half(v); \
+        } \
+    } \
+}
+
+DEFINE_QMM_INT8_NAX(qmm_int8_g32_nax,      64)
+DEFINE_QMM_INT8_NAX(qmm_int8_g32_nax_m128, 128)
+
+#define DEFINE_QMM_UINT4_NAX(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    device uint8_t* Wq [[buffer(1)]], \
+    const device half2* ScaleMin [[buffer(2)]], \
+    const device half* Resid [[buffer(3)]], \
+    device half* Out [[buffer(4)]], \
+    constant QmmParams& p [[buffer(5)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint simd_id [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int nGroups = K >> 5; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tW(Wq, dextents<int32_t, 2>(K, N)); \
+    auto cAcc = op.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) { \
+        if (cAcc.is_valid_element(i)) cAcc[i] = 0.0f; \
+    } \
+    threadgroup float rowSumA[BM]; \
+    constexpr int rowsPerSg = BM / 4; \
+    for (int g = 0; g < nGroups; ++g) { \
+        const int k = g << 5; \
+        _Pragma("clang loop unroll(full)") \
+        for (int rr = 0; rr < rowsPerSg; ++rr) { \
+            int ml = (int)simd_id * rowsPerSg + rr; \
+            int mg = m0 + ml; \
+            float av = (mg < M) ? float(A[mg * K + k + (int)lane]) : 0.0f; \
+            float rs = simd_sum(av); \
+            if (lane == 0u) rowSumA[ml] = rs; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        auto sA = tA.slice(k, m0); \
+        auto sW = tW.slice(k, n0); \
+        auto cTmp = op.get_destination_cooperative_tensor<decltype(tA), decltype(tW), float>(); \
+        op.run(sA, sW, cTmp); \
+        _Pragma("clang loop unroll(full)") \
+        for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) { \
+            if (!cAcc.is_valid_element(i)) continue; \
+            auto idx = cAcc.get_multidimensional_index(i); \
+            int n = n0 + (int)idx[0]; \
+            int ml = (int)idx[1]; \
+            if (n < N) { \
+                half2 sm = ScaleMin[n * nGroups + g]; \
+                cAcc[i] = fma(cTmp[i], float(sm.x), fma(rowSumA[ml], float(sm.y), cAcc[i])); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    const bool addRes = (p.addResidual != 0); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cAcc.get_capacity(); ++i) { \
+        if (!cAcc.is_valid_element(i)) continue; \
+        auto idx = cAcc.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            float v = cAcc[i]; \
+            if (addRes) v += float(Resid[m * N + n]); \
+            Out[m * N + n] = half(v); \
+        } \
+    } \
+}
+
+DEFINE_QMM_UINT4_NAX(qmm_uint4_g32_nax,      64)
+DEFINE_QMM_UINT4_NAX(qmm_uint4_g32_nax_m128, 128)
+
+#define DEFINE_QMM_SWIGLU_INT8_NAX(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    device int8_t* Wg [[buffer(1)]], \
+    const device half* Sg [[buffer(2)]], \
+    device int8_t* Wu [[buffer(3)]], \
+    const device half* Su [[buffer(4)]], \
+    device half* Out [[buffer(5)]], \
+    constant QmmParams& p [[buffer(6)]], \
+    uint2 tgid [[threadgroup_position_in_grid]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int nGroups = K >> 5; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tWg(Wg, dextents<int32_t, 2>(K, N)); \
+    tensor<device int8_t, dextents<int32_t, 2>, tensor_inline> tWu(Wu, dextents<int32_t, 2>(K, N)); \
+    auto cGate = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWg), float>(); \
+    auto cUp   = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWu), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+        if (cGate.is_valid_element(i)) { cGate[i] = 0.0f; cUp[i] = 0.0f; } \
+    } \
+    for (int g = 0; g < nGroups; ++g) { \
+        auto sA = tA.slice(g << 5, m0); \
+        auto sWg = tWg.slice(g << 5, n0); \
+        auto sWu = tWu.slice(g << 5, n0); \
+        auto tG = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWg), float>(); \
+        auto tU = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWu), float>(); \
+        op.run(sA, sWg, tG); \
+        op.run(sA, sWu, tU); \
+        _Pragma("clang loop unroll(full)") \
+        for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+            if (!cGate.is_valid_element(i)) continue; \
+            auto idx = cGate.get_multidimensional_index(i); \
+            int n = n0 + (int)idx[0]; \
+            if (n < N) { \
+                cGate[i] = fma(tG[i], float(Sg[n * nGroups + g]), cGate[i]); \
+                cUp[i]   = fma(tU[i], float(Su[n * nGroups + g]), cUp[i]); \
+            } \
+        } \
+    } \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+        if (!cGate.is_valid_element(i)) continue; \
+        auto idx = cGate.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            Out[m * N + n] = half(silu_f(cGate[i]) * cUp[i]); \
+        } \
+    } \
+}
+
+DEFINE_QMM_SWIGLU_INT8_NAX(qmm_swiglu_int8_g32_nax,      64)
+DEFINE_QMM_SWIGLU_INT8_NAX(qmm_swiglu_int8_g32_nax_m128, 128)
+
+#define DEFINE_QMM_SWIGLU_UINT4_NAX(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    device uint8_t* Wg [[buffer(1)]], \
+    const device half2* Sg [[buffer(2)]], \
+    device uint8_t* Wu [[buffer(3)]], \
+    const device half2* Su [[buffer(4)]], \
+    device half* Out [[buffer(5)]], \
+    constant QmmParams& p [[buffer(6)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint simd_id [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int nGroups = K >> 5; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, 32, false, true, true, matmul2d_descriptor::mode::multiply \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tWg(Wg, dextents<int32_t, 2>(K, N)); \
+    tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> tWu(Wu, dextents<int32_t, 2>(K, N)); \
+    auto cGate = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWg), float>(); \
+    auto cUp   = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWu), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+        if (cGate.is_valid_element(i)) { cGate[i] = 0.0f; cUp[i] = 0.0f; } \
+    } \
+    threadgroup float rowSumA[BM]; \
+    constexpr int rowsPerSg = BM / 4; \
+    for (int g = 0; g < nGroups; ++g) { \
+        const int k = g << 5; \
+        _Pragma("clang loop unroll(full)") \
+        for (int rr = 0; rr < rowsPerSg; ++rr) { \
+            int ml = (int)simd_id * rowsPerSg + rr; \
+            int mg = m0 + ml; \
+            float av = (mg < M) ? float(A[mg * K + k + (int)lane]) : 0.0f; \
+            float rs = simd_sum(av); \
+            if (lane == 0u) rowSumA[ml] = rs; \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        auto sA = tA.slice(k, m0); \
+        auto sWg = tWg.slice(k, n0); \
+        auto sWu = tWu.slice(k, n0); \
+        auto tG = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWg), float>(); \
+        auto tU = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWu), float>(); \
+        op.run(sA, sWg, tG); \
+        op.run(sA, sWu, tU); \
+        _Pragma("clang loop unroll(full)") \
+        for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+            if (!cGate.is_valid_element(i)) continue; \
+            auto idx = cGate.get_multidimensional_index(i); \
+            int n = n0 + (int)idx[0]; \
+            int ml = (int)idx[1]; \
+            if (n < N) { \
+                half2 smg = Sg[n * nGroups + g]; \
+                half2 smu = Su[n * nGroups + g]; \
+                float rs = rowSumA[ml]; \
+                cGate[i] = fma(tG[i], float(smg.x), fma(rs, float(smg.y), cGate[i])); \
+                cUp[i]   = fma(tU[i], float(smu.x), fma(rs, float(smu.y), cUp[i])); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+        if (!cGate.is_valid_element(i)) continue; \
+        auto idx = cGate.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            Out[m * N + n] = half(silu_f(cGate[i]) * cUp[i]); \
+        } \
+    } \
+}
+
+DEFINE_QMM_SWIGLU_UINT4_NAX(qmm_swiglu_uint4_g32_nax,      64)
+DEFINE_QMM_SWIGLU_UINT4_NAX(qmm_swiglu_uint4_g32_nax_m128, 128)
 
 // ============================================================================
 // 5. Bandwidth-Saturated Vectorized Decode GEMV (`M = 1..4`, ~480 GB/s on M4 Max!)
