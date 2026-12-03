@@ -1,0 +1,45 @@
+# Dynamic Core AI Q4_K_M-equivalent for H2O-Lightning-4B v2.0.3 (`H2ODynamicBackbone`)
+# Mirrors h2o-lightning-4b-Q4_K_M.gguf's exact 32 Q6_K body tensors via n_bits=6,
+# keeping GDN in_proj_a/b (48 tensors, ~8 MB) and ~300-row readout_lm_head (~1.5 MB) in FP16.
+kmeans_palettization_config:
+  global_config:
+    op_state_spec:
+      weight:
+        n_bits: 4
+        granularity:
+          type: per_grouped_channel
+          axis: 0
+          group_size: 32
+
+  module_name_configs:
+    # Keep tiny GDN decay/update gates (~8 MB) + exact readout head (~1.5 MB) in FP16
+    'core\.layers\.\d+\.linear_attn\.in_proj_(a|b)$': null
+    'core\.readout_lm_head$': null
+
+    # Exact H2O Q4_K_M Q6_K promotions (32 body tensors)
+    'core\.layers\.(0|1|2|3|6|9|12|15|18|21|24|27|28|29|30|31)\.mlp\.down_proj$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32
+
+    'core\.layers\.(0|1|2|6|9|12|18|21|24|28|29|30)\.linear_attn\.in_proj_qkv$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32
+
+    'core\.layers\.(3|15|27|31)\.self_attn\.v_proj$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32

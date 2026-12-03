@@ -1,0 +1,58 @@
+# Core AI Q4_K_M-Attn6 for H2O-Lightning-4B v2.0.3 (`H2ODynamicBackbone`)
+# Keeps ALL 104 token-mixing (Gated DeltaNet + Full Attention) projections and critical
+# MLP down_proj + early/late MLP layers at 6-bit k-means (group_size=32), while bulk MLP
+# gate_proj / up_proj / middle down_proj stay 4-bit (group_size=32).
+# Target total bundle (with 0.65 GB vision tower + 0.59 GB int8 embed): ~3.38-3.45 GB.
+kmeans_palettization_config:
+  global_config:
+    op_state_spec:
+      weight:
+        n_bits: 4
+        granularity:
+          type: per_grouped_channel
+          axis: 0
+          group_size: 32
+
+  module_name_configs:
+    # Keep tiny GDN decay/update gates (~8 MB) + exact ~300-row readout head (~1.5 MB) in FP16
+    'core\.layers\.\d+\.linear_attn\.in_proj_(a|b)$': null
+    'core\.readout_lm_head$': null
+
+    # ALL 24 Gated DeltaNet projections (in_proj_qkv, in_proj_z, out_proj) at 6-bit
+    'core\.layers\.\d+\.linear_attn\.(in_proj_qkv|in_proj_z|out_proj)$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32
+
+    # ALL 8 Full-Attention projections (q_proj, k_proj, v_proj, o_proj) at 6-bit
+    'core\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32
+
+    # Critical MLP down_proj (16 Q4_K_M layers) + boundary MLP layers (0, 1, 30, 31) at 6-bit
+    'core\.layers\.(0|1|2|3|6|9|12|15|18|21|24|27|28|29|30|31)\.mlp\.down_proj$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32
+
+    'core\.layers\.(0|1|30|31)\.mlp\.(gate_proj|up_proj)$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32
