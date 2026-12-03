@@ -38,6 +38,7 @@ from h2o_coreai.host import (
     render_instructions,
     render_state,
     resize_bicubic_pillow_exact,
+    select_vision_bucket,
     verify_tokenizer_contract,
 )
 
@@ -245,3 +246,11 @@ def test_g0_readout_vocab_and_box_fsm_parity():
     # Check Platt calibration matches H2O box.py exactly
     assert parsed["confidence"] == h2o_box.calibrate(parsed["raw_confidence"], 0.7165, 2.1989)
     assert platt_calibrate(0.5) == h2o_box.calibrate(0.5, 0.7165, 2.1989)
+
+
+def test_vision_bucket_high_res_selection():
+    assert select_vision_bucket(1920, 1080, prefer_high_res=False).name == "l960x544"
+    assert select_vision_bucket(1920, 1080, prefer_high_res=True).name == "l1280x736"
+    assert select_vision_bucket(750, 1334, prefer_high_res=False).name == "p544x960"
+    assert select_vision_bucket(750, 1334, prefer_high_res=True).name == "p736x1280"
+    assert select_vision_bucket(800, 800, prefer_high_res=True).name == "s896"

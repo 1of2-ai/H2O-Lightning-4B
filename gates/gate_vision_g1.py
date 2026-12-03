@@ -199,7 +199,7 @@ def main() -> None:
     ap.add_argument("--model-dir", default="models/h2o-lightning-4b-v2.0.3")
     ap.add_argument("--aimodel", default="exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel")
     ap.add_argument("--aot", default="")
-    ap.add_argument("--buckets", default="s448,l960x544,p544x960,s896")
+    ap.add_argument("--buckets", default="s448,l960x544,p544x960,s896,l1280x736,p736x1280")
     ap.add_argument("--out", default="work/gate_vision_g1.json")
     args = ap.parse_args()
     asyncio.run(run_gate(args))

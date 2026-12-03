@@ -74,4 +74,13 @@ struct HostParityTests {
         let cal = BoxJSONGrammarFSM.plattCalibrate(0.85)
         #expect(abs(cal - 0.969032) < 1e-4)
     }
+
+    @Test func visionBucketSelectionCoversDesktopHighRes() {
+        #expect(VisionBucket.allBuckets.count == 6)
+        #expect(VisionBucket.select(width: 1920, height: 1080, preferHighRes: false) == .l960x544)
+        #expect(VisionBucket.select(width: 1920, height: 1080, preferHighRes: true) == .l1280x736)
+        #expect(VisionBucket.select(width: 750, height: 1334, preferHighRes: false) == .p544x960)
+        #expect(VisionBucket.select(width: 750, height: 1334, preferHighRes: true) == .p736x1280)
+        #expect(VisionBucket.select(width: 800, height: 800, preferHighRes: true) == .s896)
+    }
 }

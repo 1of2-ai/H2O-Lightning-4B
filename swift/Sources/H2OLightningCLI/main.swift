@@ -26,14 +26,13 @@ struct H2OLightningCLI {
         let backboneURL = URL(fileURLWithPath: argValue("--backbone", in: args)!)
         let metadataURL = URL(fileURLWithPath: argValue("--metadata", in: args)!)
         let visionURL = argValue("--vision", in: args).map { URL(fileURLWithPath: $0) }
-        let unloadVision = args.contains("--unload-vision")
+        let highRes = args.contains("--high-res")
 
         let decider = try await H2ODecider(
             modelDir: modelDir,
             backboneURL: backboneURL,
             metadataURL: metadataURL,
-            visionURL: visionURL,
-            unloadVisionAfterEncode: unloadVision
+            visionURL: visionURL
         )
 
         if cmd == "probe" {
@@ -104,7 +103,8 @@ struct H2OLightningCLI {
                         let res = try await decider.decide(
                             type: qtype, stateText: stateStr, instructions: instr,
                             options: opts, images: imgs, bidirectional: true,
-                            useCalibrator: true, applyIDK: applyIDK, applyFloor: true, trim: true
+                            useCalibrator: true, applyIDK: applyIDK, applyFloor: true, trim: true,
+                            preferHighRes: highRes
                         )
                         var rec: [String: Any] = [
                             "id": id, "split": split, "kind": "decide",
@@ -123,7 +123,7 @@ struct H2OLightningCLI {
                         let b = (rawImgs[0]["bucket"] as? String).flatMap { VisionBucket.byName($0) }
                         let img = try H2ODecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: b)
                         let instr = item["instructions"] as! String
-                        let box = try await decider.localizeBox(instructions: instr, image: img)
+                        let box = try await decider.localizeBox(instructions: instr, image: img, preferHighRes: highRes)
                         results.append([
                             "id": id, "split": split, "kind": "box",
                             "found": box.found,

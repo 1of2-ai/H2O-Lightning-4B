@@ -37,16 +37,25 @@ def main() -> None:
     ap.add_argument("--vision", required=True)
     ap.add_argument("--py-report", default="work/gate_g2_g3_g4_q4km_attn6.json")
     ap.add_argument("--manifest", default="work/fixtures/manifest.json")
-    ap.add_argument("--cli", default="swift/.build/release/h2o-lightning-cli")
+    ap.add_argument("--cli", default="")
     ap.add_argument("--out", default="work/gate_swift_g5.json")
     args = ap.parse_args()
 
     root = Path(__file__).resolve().parents[1]
+    if args.cli:
+        cli_path = root / args.cli
+    else:
+        candidates = [
+            root / "swift/.build/out/Products/Release/h2o-lightning-cli",
+            root / "swift/.build/release/h2o-lightning-cli",
+            root / "swift/.build/arm64-apple-macosx/release/h2o-lightning-cli",
+        ]
+        cli_path = next((p for p in candidates if p.exists()), candidates[0])
     ordered_manifest = build_ordered_manifest(root / args.manifest, root / "work/fixtures/manifest_ordered.json")
     swift_raw_out = root / "work/swift_g5_raw.json"
 
     cmd = [
-        str(root / args.cli),
+        str(cli_path),
         "gate-g5",
         "--model-dir", str(root / args.model_dir),
         "--backbone", str(root / args.backbone),

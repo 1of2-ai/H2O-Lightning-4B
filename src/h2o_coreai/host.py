@@ -196,11 +196,14 @@ def select_vision_bucket(
     img_aspect = max(width, 1) / max(height, 1)
     img_area = width * height
 
+    if prefer_high_res:
+        errs = {b: max(img_aspect / b.aspect, b.aspect / img_aspect) for b in cands}
+        min_err = min(errs.values())
+        near_best = [b for b in cands if errs[b] <= min_err * 1.05]
+        return min(near_best, key=lambda b: (-b.num_tokens, errs[b]))
+
     def score(b: VisionBucket) -> tuple[float, float]:
         aspect_err = max(img_aspect / b.aspect, b.aspect / img_aspect)
-        if prefer_high_res:
-            # Prefer larger area when aspect is comparable
-            return (round(aspect_err, 2), -b.num_tokens)
         # Avoid needless upscaling if a smaller bucket covers the native area
         size_pen = 0.0 if b.width * b.height >= min(img_area, 448 * 448) else 0.25
         # Prefer s448 over s896 for small square images unless high_res requested

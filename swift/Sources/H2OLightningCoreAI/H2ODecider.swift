@@ -2,16 +2,16 @@ import CoreAI
 import CoreGraphics
 import Foundation
 
-/// High-level Swift 6 Core AI runtime for H2O-Lightning-4B v2.0.3 (iOS 27.2+ & macOS 27.2+).
+/// High-level Swift 6 Core AI runtime for H2O-Lightning-4B v2.0.3 (macOS 27.2+ Apple Silicon GPU).
 ///
 /// Supports:
+///   - Universal portable `.aimodel` bundles (runs on every Apple Silicon Mac via Core AI GPU
+///     on-device specialization + `AIModelCache`), as well as precompiled `.aimodelc` closures.
 ///   - `decide(...)` for `choice` (up to 255 options), `noul` (`noul_floor = 0.801`), `score`,
 ///     `idk.cutoff = 0.80`, `Y_FR` residual calibration, true two-way bidirectional vs one-way attention,
-///     and 0..4 aspect-bucketed images.
-///   - `localizeBox(...)` for stateful causal constrained JSON `{"bbox_2d":[x1,y1,x2,y2]}` decode,
-///     Platt confidence calibration, and two-way `present` probability.
-///   - Low-memory iOS option (`unloadVisionAfterEncode`) that releases the 669 MB vision model
-///     immediately after encoding images to fit 8 GB iPhones comfortably.
+///     and 0..4 aspect-bucketed images (up to 1280×736 / 736×1280 high-res desktop buckets).
+///   - `localizeBox(...)` for stateful causal constrained JSON `{"bbox_2d":[x1,y1,x2,y2]}` decode
+///     (4096-token KV context), Platt confidence calibration, and two-way `present` probability.
 public final class H2ODecider: @unchecked Sendable {
     public enum QuestionType: String, Sendable, Codable {
         case choice
@@ -90,7 +90,6 @@ public final class H2ODecider: @unchecked Sendable {
     public let config: H2OServeConfig
     public let tokenizer: Qwen35Tokenizer
     public let calibrator: YFRCalibrator
-    public let unloadVisionAfterEncode: Bool
 
     private let backboneURL: URL
     private let visionURL: URL?
@@ -105,18 +104,52 @@ public final class H2ODecider: @unchecked Sendable {
 
     private var visionModel: AIModel?
     private var visionFns: [String: (InferenceFunction, InferenceFunctionDescriptor)] = [:]
-    public private(set) var availableVisionBuckets: [VisionBucket] = [.s448, .l960x544, .p544x960, .s896]
+    public private(set) var availableVisionBuckets: [VisionBucket] = VisionBucket.allBuckets
+
+    /// Load an `.aimodel` (universal portable, specialized onto the local Mac's GPU and cached
+    /// via `AIModelCache`) or a precompiled `.aimodelc`.
+    private static func loadCoreAIModel(at url: URL) async throws -> AIModel {
+        if url.pathExtension == "aimodelc" {
+            return try await AIModel(contentsOf: url, options: .default)
+        }
+        let gpuOpts = SpecializationOptions(preferredComputeUnitKind: .gpu)
+        do {
+            return try await AIModel.specialize(
+                contentsOf: url,
+                options: gpuOpts,
+                cache: .default,
+                cachePolicy: .default
+            )
+        } catch {
+            // Bare CLI binaries or sandboxed processes without an app cache container fall back
+            // cleanly to direct in-process GPU specialization.
+            return try await AIModel(contentsOf: url, options: gpuOpts)
+        }
+    }
+
+    /// Convenience initializer for a packaged `H2O-Lightning-4B-CoreAI` release bundle directory.
+    public convenience init(bundleDir: URL) async throws {
+        let assets = bundleDir.appendingPathComponent("assets")
+        let backboneURL = assets.appendingPathComponent("h2o_lightning_4b_backbone_q4km_attn6.aimodel")
+        let metadataURL = bundleDir.appendingPathComponent("backbone_metadata.json")
+        let visionCandidate = assets.appendingPathComponent("h2o_lightning_4b_vision_fp16w32.aimodel")
+        let visionURL = FileManager.default.fileExists(atPath: visionCandidate.path) ? visionCandidate : nil
+        try await self.init(
+            modelDir: bundleDir,
+            backboneURL: backboneURL,
+            metadataURL: metadataURL,
+            visionURL: visionURL
+        )
+    }
 
     public init(
         modelDir: URL,
         backboneURL: URL,
         metadataURL: URL,
-        visionURL: URL? = nil,
-        unloadVisionAfterEncode: Bool = false
+        visionURL: URL? = nil
     ) async throws {
         self.backboneURL = backboneURL
         self.visionURL = visionURL
-        self.unloadVisionAfterEncode = unloadVisionAfterEncode
 
         let tokPath = modelDir.appendingPathComponent("tokenizer/tokenizer.json")
         let tokURL = FileManager.default.fileExists(atPath: tokPath.path)
@@ -129,7 +162,7 @@ public final class H2ODecider: @unchecked Sendable {
         )
         self.calibrator = try YFRCalibrator(modelDir: modelDir)
 
-        self.backbone = try await AIModel(contentsOf: backboneURL)
+        self.backbone = try await Self.loadCoreAIModel(at: backboneURL)
         guard let eFn = try backbone.loadFunction(named: "embed"),
               let eDesc = backbone.functionDescriptor(for: "embed")
         else { throw RuntimeError.missingFunction("embed") }
@@ -144,14 +177,14 @@ public final class H2ODecider: @unchecked Sendable {
         self.boxFn = try? backbone.loadFunction(named: "box_step")
         self.boxDesc = backbone.functionDescriptor(for: "box_step")
 
-        if let vURL = visionURL, !unloadVisionAfterEncode {
+        if let vURL = visionURL {
             try await loadVisionIfNeeded(vURL)
         }
     }
 
     private func loadVisionIfNeeded(_ url: URL) async throws {
         if visionModel != nil { return }
-        let vm = try await AIModel(contentsOf: url)
+        let vm = try await Self.loadCoreAIModel(at: url)
         self.visionModel = vm
         var buckets = [VisionBucket]()
         for b in VisionBucket.allBuckets {
@@ -164,11 +197,6 @@ public final class H2ODecider: @unchecked Sendable {
         if !buckets.isEmpty {
             self.availableVisionBuckets = buckets
         }
-    }
-
-    public func unloadVision() {
-        visionFns.removeAll()
-        visionModel = nil
     }
 
     // MARK: - Stride-safe NDArray helpers
@@ -266,11 +294,14 @@ public final class H2ODecider: @unchecked Sendable {
 
     // MARK: - Core primitives: Vision, Embed, Decide, Box
 
-    public func encodeImage(_ input: ImageInput) async throws -> (embeds: [Float16], bucket: VisionBucket, ms: Double) {
+    public func encodeImage(_ input: ImageInput, preferHighRes: Bool = false) async throws -> (embeds: [Float16], bucket: VisionBucket, ms: Double) {
         guard let vURL = visionURL else { throw RuntimeError.visionNotConfigured }
         try await loadVisionIfNeeded(vURL)
         let bucket = input.bucket ?? VisionBucket.select(
-            width: input.width, height: input.height, available: availableVisionBuckets
+            width: input.width,
+            height: input.height,
+            available: availableVisionBuckets,
+            preferHighRes: preferHighRes
         )
         guard let (vFn, vDesc) = visionFns[bucket.entrypointName] else {
             throw RuntimeError.missingFunction(bucket.entrypointName)
@@ -443,7 +474,8 @@ public final class H2ODecider: @unchecked Sendable {
         useCalibrator: Bool = true,
         applyIDK: Bool = false,
         applyFloor: Bool = true,
-        trim: Bool = true
+        trim: Bool = true,
+        preferHighRes: Bool = false
     ) async throws -> DecideResult {
         var names = options.map(\.name)
         var descs = options.map(\.description)
@@ -453,13 +485,10 @@ public final class H2ODecider: @unchecked Sendable {
         var visionMs = 0.0
         if !images.isEmpty {
             for img in images {
-                let enc = try await encodeImage(img)
+                let enc = try await encodeImage(img, preferHighRes: preferHighRes)
                 imgEmbeds.append(enc.embeds)
                 imgGrids.append(enc.bucket.gridTHW)
                 visionMs += enc.ms
-            }
-            if unloadVisionAfterEncode {
-                unloadVision()
             }
         }
 
@@ -568,14 +597,11 @@ public final class H2ODecider: @unchecked Sendable {
         )
     }
 
-    public func localizeBox(instructions: String, image: ImageInput) async throws -> BoxResult {
+    public func localizeBox(instructions: String, image: ImageInput, preferHighRes: Bool = false) async throws -> BoxResult {
         guard let bFn = boxFn, let bDesc = boxDesc else {
             throw RuntimeError.missingFunction("box_step")
         }
-        let enc = try await encodeImage(image)
-        if unloadVisionAfterEncode {
-            unloadVision()
-        }
+        let enc = try await encodeImage(image, preferHighRes: preferHighRes)
 
         let chat = BoxJSONGrammarFSM.buildGroundingChatText(instructions: instructions, numImages: 1)
         let (ids, mmTypes) = PromptContract.encodeMultimodalPrompt(

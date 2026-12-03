@@ -1,12 +1,12 @@
-"""Assemble final shipping bundle under `exports/release/H2O-Lightning-4B-CoreAI-v2.0.3/`
-with descriptor.json, verbatim H2O v2.0.3 assets, gate receipts G0-G5, and SHA256SUMS."""
+"""Assemble final macOS 27.2+ shipping bundle under `exports/release/H2O-Lightning-4B-CoreAI-v2.0.3/`
+with universal portable `.aimodel` assets (runs on all Apple Silicon Macs via on-device GPU specialization),
+descriptor.json, verbatim H2O v2.0.3 assets, gate receipts G0-G5, and SHA256SUMS."""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import shutil
-import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +60,8 @@ def main() -> None:
         if p.exists():
             shutil.copy2(p, rel / "receipts" / p.name)
 
+    backbone_meta = json.loads((ROOT / "exports/backbone/h2o_lightning_4b_backbone_q4km_attn6_metadata.json").read_text())
+    vision_meta = json.loads((ROOT / "exports/vision/vision_metadata.json").read_text())
     shutil.copy2(
         ROOT / "exports/backbone/h2o_lightning_4b_backbone_q4km_attn6_metadata.json",
         rel / "backbone_metadata.json",
@@ -70,36 +72,29 @@ def main() -> None:
     )
     shutil.copy2(ROOT / "configs/dynamic_q4_km_attn6.yaml", rel / "quant_config.yaml")
 
-    # 3. Record portable + AOT closure inventory (symlinked locally to avoid duplicating ~15 GB on disk,
-    #    with exact byte sizes and SHA256 hashes of every key payload!)
+    # 3. Link universal portable `.aimodel` assets (single bundle for all Apple Silicon Macs M1-M6+)
     assets_dir = rel / "assets"
     assets_dir.mkdir()
+    vision_aimodel = ROOT / "exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel"
+    backbone_aimodel = ROOT / "exports/backbone/h2o_lightning_4b_backbone_q4km_attn6.aimodel"
     asset_map = {
-        "h2o_lightning_4b_vision_fp16w32.aimodel": ROOT / "exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel",
-        "h2o_lightning_4b_backbone_q4km_attn6.aimodel": ROOT / "exports/backbone/h2o_lightning_4b_backbone_q4km_attn6.aimodel",
+        vision_aimodel.name: vision_aimodel,
+        backbone_aimodel.name: backbone_aimodel,
     }
-    aot_inventory = []
-    for plat_arch, p in (
-        ("macOS_h16c_vision", ROOT / "exports/vision/aot_mac/h2o_lightning_4b_vision_fp16w32.h16c.aimodelc"),
-        ("iOS_h16p_vision", ROOT / "exports/vision/aot_ios_h16p/h2o_lightning_4b_vision_fp16w32.h16p.aimodelc"),
-        ("iOS_h17p_vision", ROOT / "exports/vision/aot_ios_h17p/h2o_lightning_4b_vision_fp16w32.h17p.aimodelc"),
-        ("iOS_h18p_vision", ROOT / "exports/vision/aot_ios_h18p/h2o_lightning_4b_vision_fp16w32.h18p.aimodelc"),
-        ("iOS_h19p_vision", ROOT / "exports/vision/aot_ios_h19p/h2o_lightning_4b_vision_fp16w32.h19p.aimodelc"),
-        ("macOS_h16c_backbone", ROOT / "exports/backbone/aot_macos_h16c/h2o_lightning_4b_backbone_q4km_attn6.h16c.aimodelc"),
-        ("iOS_h16p_backbone", ROOT / "exports/backbone/aot_ios_h16p/h2o_lightning_4b_backbone_q4km_attn6.h16p.aimodelc"),
-        ("iOS_h17p_backbone", ROOT / "exports/backbone/aot_ios_h17p/h2o_lightning_4b_backbone_q4km_attn6.h17p.aimodelc"),
-        ("iOS_h18p_backbone", ROOT / "exports/backbone/aot_ios_h18p/h2o_lightning_4b_backbone_q4km_attn6.h18p.aimodelc"),
-        ("iOS_h19p_backbone", ROOT / "exports/backbone/aot_ios_h19p/h2o_lightning_4b_backbone_q4km_attn6.h19p.aimodelc"),
-    ):
-        if p.exists():
-            link = assets_dir / p.name
-            if not link.exists():
-                link.symlink_to(p)
-            aot_inventory.append({"tag": plat_arch, "name": p.name, "bytes": dir_size(p), "gb": round(dir_size(p) / (1024**3), 3)})
-
+    asset_inventory = []
     for name, src in asset_map.items():
-        if src.exists():
-            (assets_dir / name).symlink_to(src)
+        if not src.exists():
+            raise FileNotFoundError(f"Missing portable model asset: {src}")
+        (assets_dir / name).symlink_to(src)
+        sz = dir_size(src)
+        asset_inventory.append({
+            "name": name,
+            "format": "portable_aimodel",
+            "bytes": sz,
+            "gib": round(sz / (1024**3), 3),
+        })
+
+    total_bytes = sum(a["bytes"] for a in asset_inventory)
 
     # 4. Write descriptor.json
     descriptor = {
@@ -107,41 +102,48 @@ def main() -> None:
         "source_repo": "h2oai/H2O-Lightning-4B",
         "source_version": "v2.0.3",
         "license": "Apache-2.0",
-        "min_os": {"iOS": "27.2", "macOS": "27.2"},
+        "min_os": {"macOS": "27.2"},
+        "hardware": "Apple Silicon Mac (universal portable .aimodel — specializes onto local GPU via Core AI)",
         "architecture": {
             "backbone": "Qwen3.5-4B hybrid (24x GatedDeltaNet + 8x Full-Attn), dynamic nn.Linear + native GatedDeltaUpdate",
             "quantization": "q4_km_attn6 (128x 6-bit k-means, 72x 4-bit k-means, 49x FP16, int8 embeddings, FP16 300-row readout_lm_head)",
-            "vision": "Qwen3.5 ViT FP16-storage / FP32-compute, 4 shared-weight aspect buckets (s448, l960x544, p544x960, s896)",
-            "features": ["two_way_bidirectional", "yfr_residual_calibrator", "noul_floor_0.801", "idk_cutoff_0.80", "wide_labels_255", "box_constrained_json_platt", "multi_image_up_to_4"],
+            "vision": (
+                f"Qwen3.5 ViT FP16-storage / FP32-compute, {len(vision_meta['buckets'])} shared-weight aspect buckets "
+                f"({', '.join(b['name'] for b in vision_meta['buckets'])})"
+            ),
+            "max_decide_seq": backbone_meta.get("max_decide_seq", 16384),
+            "box_ctx": backbone_meta.get("box_ctx", 4096),
+            "features": [
+                "two_way_bidirectional",
+                "yfr_residual_calibrator",
+                "noul_floor_0.801",
+                "idk_cutoff_0.80",
+                "wide_labels_255",
+                "box_constrained_json_platt",
+                "multi_image_up_to_4",
+                "desktop_high_res_vision_buckets",
+            ],
         },
-        "total_per_device_bytes": (
-            dir_size(ROOT / "exports/backbone/aot_ios_h16p/h2o_lightning_4b_backbone_q4km_attn6.h16p.aimodelc")
-            + dir_size(ROOT / "exports/vision/aot_ios_h16p/h2o_lightning_4b_vision_fp16w32.h16p.aimodelc")
-        ),
-        "total_per_device_gib": round(
-            (
-                dir_size(ROOT / "exports/backbone/aot_ios_h16p/h2o_lightning_4b_backbone_q4km_attn6.h16p.aimodelc")
-                + dir_size(ROOT / "exports/vision/aot_ios_h16p/h2o_lightning_4b_vision_fp16w32.h16p.aimodelc")
-            )
-            / (1024**3),
-            3,
-        ),
-        "aot_closures": aot_inventory,
+        "total_bundle_bytes": total_bytes,
+        "total_bundle_gib": round(total_bytes / (1024**3), 3),
+        "assets": asset_inventory,
     }
     (rel / "descriptor.json").write_text(json.dumps(descriptor, indent=2))
 
-    # 5. Generate SHA256SUMS over all regular metadata/contract/receipt files + portable model hashes
+    # 5. Generate SHA256SUMS over all regular metadata/contract/receipt files + portable model payloads
     lines = []
     for f in sorted(rel.rglob("*")):
         if f.is_file() and not f.is_symlink() and f.name != "SHA256SUMS":
             lines.append(f"{sha256_file(f)}  {f.relative_to(rel)}")
     for label, p in asset_map.items():
-        if p.exists():
-            for inner in sorted(p.rglob("*")):
-                if inner.is_file():
-                    lines.append(f"{sha256_file(inner)}  assets/{label}/{inner.relative_to(p)}")
+        for inner in sorted(p.rglob("*")):
+            if inner.is_file():
+                lines.append(f"{sha256_file(inner)}  assets/{label}/{inner.relative_to(p)}")
     (rel / "SHA256SUMS").write_text("\n".join(lines) + "\n")
-    print(f"Packaged release bundle at {rel} ({len(aot_inventory)} AOT closures, {len(lines)} SHA256 entries)")
+    print(
+        f"Packaged macOS release bundle at {rel} "
+        f"({descriptor['total_bundle_gib']} GiB across {len(asset_inventory)} universal .aimodel assets, {len(lines)} SHA256 entries)"
+    )
 
 
 if __name__ == "__main__":

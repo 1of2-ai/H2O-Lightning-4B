@@ -48,7 +48,7 @@ public struct VisionBucket: Sendable, Hashable, Codable {
     public static func select(
         width: Int,
         height: Int,
-        available: [VisionBucket] = [.s448, .l960x544, .p544x960, .s896],
+        available: [VisionBucket] = VisionBucket.allBuckets,
         maxTokens: Int = 920,
         preferHighRes: Bool = false
     ) -> VisionBucket {
@@ -63,12 +63,21 @@ public struct VisionBucket: Sendable, Hashable, Codable {
         let imgAspect = Double(max(width, 1)) / Double(max(height, 1))
         let imgArea = width * height
 
+        if preferHighRes {
+            let errs = cands.map { b -> (VisionBucket, Double) in
+                (b, max(imgAspect / b.aspect, b.aspect / imgAspect))
+            }
+            let minErr = errs.map(\.1).min() ?? 1.0
+            let nearBest = errs.filter { $0.1 <= minErr * 1.05 }
+            return nearBest.min { lhs, rhs in
+                if lhs.0.numTokens != rhs.0.numTokens { return lhs.0.numTokens > rhs.0.numTokens }
+                return lhs.1 < rhs.1
+            }?.0 ?? .s448
+        }
+
         func score(_ b: VisionBucket) -> (Double, Double) {
             let aspectErr = max(imgAspect / b.aspect, b.aspect / imgAspect)
             let roundedErr = (aspectErr * 100.0).rounded() / 100.0
-            if preferHighRes {
-                return (roundedErr, Double(-b.numTokens))
-            }
             var sizePen = (b.width * b.height >= min(imgArea, 448 * 448)) ? 0.0 : 0.25
             if b.name == "s896" && imgArea <= 512 * 512 {
                 sizePen += 0.15
