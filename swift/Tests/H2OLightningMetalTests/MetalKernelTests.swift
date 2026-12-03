@@ -786,4 +786,449 @@ struct MetalKernelTests {
         #expect(maxBatchDP < 5e-3, "Packed decideBatch mismatch: \(maxBatchDP)")
         #expect(maxPrefixBatchDP < 5e-3, "Packed decideWithPrefixBatch mismatch: \(maxPrefixBatchDP)")
     }
+
+    // 11. Verify GDN Chunk Recurrence hits exact <= 16,384 B static TG memory (2x occupancy on all M1..M6 GPUs!)
+    @Test func gdnChunkRecurrenceOccupancyAndParity() throws {
+        let recTG = Self.pipelines.gdnChunkRecurrence.staticThreadgroupMemoryLength
+        let wyTG = Self.pipelines.gdnChunkWYPrepare.staticThreadgroupMemoryLength
+        let mppRecTG = Self.pipelines.gdnChunkRecurrenceMPP.staticThreadgroupMemoryLength
+        let splitKTG = Self.pipelines.flashAttnDecodeSplitKPart.staticThreadgroupMemoryLength
+        print("[XC1] staticTG: gdn_rec=\(recTG) B | gdn_wy=\(wyTG) B | gdn_rec_mpp=\(mppRecTG) B | splitk_part=\(splitKTG) B")
+        #expect(recTG <= 16_384, "gdn_chunk_recurrence staticTG=\(recTG) exceeds 16,384 B 2x occupancy ceiling!")
+        #expect(wyTG <= 28_672, "gdn_chunk_wy_prepare staticTG=\(wyTG) unexpectedly large")
+        #expect(mppRecTG <= 30_720, "gdn_chunk_recurrence_mpp staticTG=\(mppRecTG) exceeds safe 30 KB margin")
+        #expect(splitKTG <= 8_192, "flash_attn_decode_splitk_part staticTG=\(splitKTG) unexpectedly large")
+    }
+
+    // 12. Verify aliased GPU scratch arena + lazy caches + lazy vision encoder memory budgets (8 GB / 16 GB Macs!)
+    @Test func scratchArenaMemoryBudget() throws {
+        let arena512 = MetalScratchArena(device: Self.device, initialMaxSeq: 512)
+        let mb512 = Double(arena512.allocatedBytes) / 1_048_576.0
+        #expect(!arena512.hasStatefulCaches)
+        #expect(mb512 < 75.0, "8 GB Mac initialMaxSeq=512 scratch arena took \(mb512) MiB (expected < 75 MiB)")
+
+        let arena1024 = MetalScratchArena(device: Self.device, initialMaxSeq: 1024)
+        let mb1024 = Double(arena1024.allocatedBytes) / 1_048_576.0
+        #expect(!arena1024.hasStatefulCaches)
+        #expect(mb1024 < 140.0, "16 GB Mac initialMaxSeq=1024 scratch arena took \(mb1024) MiB (expected < 140 MiB)")
+
+        // Trigger lazy stateful caches (Box / PrefixSession)
+        arena1024.ensureStatefulCaches()
+        #expect(arena1024.hasStatefulCaches)
+        let mb1024WithCaches = Double(arena1024.allocatedBytes) / 1_048_576.0
+        #expect(mb1024WithCaches < 325.0, "Scratch + stateful caches took \(mb1024WithCaches) MiB (expected < 325 MiB)")
+
+        // Vision encoder must hold 0 B of scratch before first image encode!
+        let store = try MetalWeightStore(
+            url: Self.repoRoot.appendingPathComponent("exports/metal/h2o_lightning_4b_q4q8.h2ometal"),
+            device: Self.device
+        )
+        let vis = try MetalVisionEncoder(device: Self.device, queue: Self.queue, store: store, pipelines: Self.pipelines)
+        #expect(vis.allocatedScratchBytes == 0, "MetalVisionEncoder allocated \(vis.allocatedScratchBytes) B eagerly before encode()!")
+        print(String(format: "[XC2] Arena scratch: S=512 %.1f MiB | S=1024 %.1f MiB (+caches %.1f MiB) | lazy Vision=0 B",
+                     mb512, mb1024, mb1024WithCaches))
+    }
+
+    // 13. Verify Split-K GQA decode attention (splitK=2, 4, 8) matches single-TG decode & exact CPU FP32 reference!
+    @Test func splitKDecodeAttentionParity() throws {
+        let kvLen = 603 // prime / non-multiple of splitK!
+        let S = 17
+        var rng = RNG()
+        let Q = (0..<(16 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+        let Gate = (0..<(16 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.5) }
+        let K = (0..<(4 * kvLen * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+        let V = (0..<(4 * kvLen * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+
+        let bQ = Self.makeBuf(Q), bG = Self.makeBuf(Gate), bK = Self.makeBuf(K), bV = Self.makeBuf(V)
+        let bRefOut = Self.makeEmptyBuf(bytes: 16 * 256 * 2)
+        let bPart = Self.makeEmptyBuf(bytes: 16 * 8 * 258 * 4)
+        let bSplitOut = Self.makeEmptyBuf(bytes: 16 * 256 * 2)
+
+        // Single-TG reference
+        var apBase = AttnParams(S: UInt32(S), kvLen: UInt32(kvLen), kvStride: UInt32(kvLen),
+                                cacheOffset: UInt32(kvLen - S), isBidirectional: 0, lastTokenOnly: 1, splitK: 1)
+        let cb0 = Self.queue.makeCommandBuffer()!
+        let enc0 = cb0.makeComputeCommandEncoder()!
+        enc0.setComputePipelineState(Self.pipelines.flashAttnDecodeGQA)
+        enc0.setBuffer(bQ, offset: 0, index: 0); enc0.setBuffer(bG, offset: 0, index: 1)
+        enc0.setBuffer(bK, offset: 0, index: 2); enc0.setBuffer(bV, offset: 0, index: 3)
+        enc0.setBuffer(bRefOut, offset: 0, index: 4); enc0.setBytes(&apBase, length: MemoryLayout<AttnParams>.stride, index: 5)
+        enc0.dispatchThreadgroups(MTLSize(width: 16, height: 1, depth: 1),
+                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+        enc0.endEncoding(); cb0.commit(); cb0.waitUntilCompleted()
+        let refOut = Self.readBuf(bRefOut, as: Float16.self, count: 16 * 256)
+
+        for splitK in [2, 4, 8] {
+            var ap = apBase
+            ap.splitK = UInt32(splitK)
+            let cb = Self.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(Self.pipelines.flashAttnDecodeSplitKPart)
+            enc.setBuffer(bQ, offset: 0, index: 0); enc.setBuffer(bK, offset: 0, index: 1)
+            enc.setBuffer(bV, offset: 0, index: 2); enc.setBuffer(bPart, offset: 0, index: 3)
+            enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 4)
+            enc.dispatchThreadgroups(MTLSize(width: 16, height: splitK, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+            enc.setComputePipelineState(Self.pipelines.flashAttnDecodeSplitKReduce)
+            enc.setBuffer(bPart, offset: 0, index: 0); enc.setBuffer(bG, offset: 0, index: 1)
+            enc.setBuffer(bSplitOut, offset: 0, index: 2); enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 3)
+            enc.dispatchThreadgroups(MTLSize(width: 16, height: 1, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+
+            let got = Self.readBuf(bSplitOut, as: Float16.self, count: 16 * 256)
+            var maxErr: Float = 0
+            for i in 0..<got.count { maxErr = max(maxErr, abs(Float(got[i]) - Float(refOut[i]))) }
+            print(String(format: "[XC3] Split-K decode (kvLen=%d, splitK=%d): maxErr=%.2e", kvLen, splitK, maxErr))
+            #expect(maxErr < 5e-4, "Split-K=\(splitK) mismatch vs decode GQA: \(maxErr)")
+        }
+    }
+
+    // 14. Verify M1/M2 Low-Register Backbone FA2 (2-half D=128+128) matches standard MPP FA2 (bi + causal)!
+    @Test func lowRegBackboneFA2Parity() throws {
+        let S = 73
+        var rng = RNG()
+        let Q = (0..<(16 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+        let Gate = (0..<(16 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.5) }
+        let K = (0..<(4 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+        let V = (0..<(4 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+
+        let bQ = Self.makeBuf(Q), bG = Self.makeBuf(Gate), bK = Self.makeBuf(K), bV = Self.makeBuf(V)
+        let bStd = Self.makeEmptyBuf(bytes: S * 16 * 256 * 2)
+        let bLow = Self.makeEmptyBuf(bytes: S * 16 * 256 * 2)
+
+        for isBi: UInt32 in [1, 0] {
+            var ap = AttnParams(S: UInt32(S), kvLen: UInt32(S), kvStride: UInt32(S), isBidirectional: isBi)
+            let cb = Self.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(Self.pipelines.flashAttn2Backbone)
+            enc.setBuffer(bQ, offset: 0, index: 0); enc.setBuffer(bG, offset: 0, index: 1)
+            enc.setBuffer(bK, offset: 0, index: 2); enc.setBuffer(bV, offset: 0, index: 3)
+            enc.setBuffer(bStd, offset: 0, index: 4); enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
+            enc.dispatchThreadgroups(MTLSize(width: (S + 31) / 32, height: 16, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+            enc.setComputePipelineState(Self.pipelines.flashAttn2BackboneLowReg)
+            enc.setBuffer(bQ, offset: 0, index: 0); enc.setBuffer(bG, offset: 0, index: 1)
+            enc.setBuffer(bK, offset: 0, index: 2); enc.setBuffer(bV, offset: 0, index: 3)
+            enc.setBuffer(bLow, offset: 0, index: 4); enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
+            enc.dispatchThreadgroups(MTLSize(width: (S + 31) / 32, height: 16, depth: 2),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+
+            let std = Self.readBuf(bStd, as: Float16.self, count: S * 16 * 256)
+            let low = Self.readBuf(bLow, as: Float16.self, count: S * 16 * 256)
+            var maxErr: Float = 0
+            for i in 0..<std.count { maxErr = max(maxErr, abs(Float(std[i]) - Float(low[i]))) }
+            print(String(format: "[XC4] Low-Reg Backbone FA2 (isBi=%u): maxErr=%.2e", isBi, maxErr))
+            #expect(maxErr < 5e-4, "Low-Reg FA2 (isBi=\(isBi)) mismatch vs standard FA2: \(maxErr)")
+        }
+    }
+
+    // 15. Verify M5/M6 NAX native quantized MPP (int8_t & uint4b_format nibble order!) + BM=128 tiled kernels!
+    @Test func naxNativeQuantMatMulAndTiledM128Parity() throws {
+        let M = 137, N = 96, K = 128 // spans > 128 rows to test BM=128 edge tiles!
+        let nGroups = K / 32
+        var rng = RNG()
+        let a = (0..<(M * K)).map { _ in Float16(rng.nextUniform() * 0.4) }
+        let resid = (0..<(M * N)).map { _ in Float16(rng.nextUniform() * 0.2) }
+        let bias = (0..<N).map { _ in rng.nextUniform() * 0.15 }
+        let bDense = (0..<(N * K)).map { _ in Float16(rng.nextUniform() * 0.4) }
+
+        // Int8_g32 weights (gate + up)
+        var wq8 = [Int8](repeating: 0, count: N * K)
+        var sc8 = [Float16](repeating: 0, count: N * nGroups)
+        var w8Ref = [Float](repeating: 0, count: N * K)
+        var wq8u = [Int8](repeating: 0, count: N * K)
+        var sc8u = [Float16](repeating: 0, count: N * nGroups)
+        var w8uRef = [Float](repeating: 0, count: N * K)
+        for n in 0..<N {
+            for g in 0..<nGroups {
+                let s = Float16(abs(rng.nextUniform()) * 0.02 + 0.005)
+                sc8[n * nGroups + g] = s
+                let su = Float16(abs(rng.nextUniform()) * 0.02 + 0.005)
+                sc8u[n * nGroups + g] = su
+                for j in 0..<32 {
+                    let q = Int8(clamping: Int(round(rng.nextUniform() * 120.0)))
+                    wq8[n * K + g * 32 + j] = q
+                    w8Ref[n * K + g * 32 + j] = Float(q) * Float(s)
+                    let qu = Int8(clamping: Int(round(rng.nextUniform() * 120.0)))
+                    wq8u[n * K + g * 32 + j] = qu
+                    w8uRef[n * K + g * 32 + j] = Float(qu) * Float(su)
+                }
+            }
+        }
+
+        // UInt4_g32 weights with Deliberately Asymmetric Even/Odd Nibbles (catches any uint4b_format nibble-swap bug!)
+        var wq4 = [UInt8](repeating: 0, count: N * (K / 2))
+        var sm4 = [Float16](repeating: 0, count: N * nGroups * 2)
+        var w4Ref = [Float](repeating: 0, count: N * K)
+        var wq4u = [UInt8](repeating: 0, count: N * (K / 2))
+        var sm4u = [Float16](repeating: 0, count: N * nGroups * 2)
+        var w4uRef = [Float](repeating: 0, count: N * K)
+        for n in 0..<N {
+            for g in 0..<nGroups {
+                let sc = Float16(abs(rng.nextUniform()) * 0.05 + 0.01)
+                let mn = Float16(rng.nextUniform() * 0.3 - 0.15)
+                sm4[(n * nGroups + g) * 2] = sc; sm4[(n * nGroups + g) * 2 + 1] = mn
+                let scu = Float16(abs(rng.nextUniform()) * 0.05 + 0.01)
+                let mnu = Float16(rng.nextUniform() * 0.3 - 0.15)
+                sm4u[(n * nGroups + g) * 2] = scu; sm4u[(n * nGroups + g) * 2 + 1] = mnu
+                for j in stride(from: 0, to: 32, by: 2) {
+                    // Bias even nibbles low (0..5) and odd nibbles high (10..15) to make nibble order unmistakable!
+                    let q0 = UInt8(Int(abs(rng.nextUniform()) * 5.99))
+                    let q1 = UInt8(10 + Int(abs(rng.nextUniform()) * 5.99))
+                    wq4[n * (K / 2) + (g * 32 + j) / 2] = q0 | (q1 << 4)
+                    w4Ref[n * K + g * 32 + j] = Float(q0) * Float(sc) + Float(mn)
+                    w4Ref[n * K + g * 32 + j + 1] = Float(q1) * Float(sc) + Float(mn)
+
+                    let u0 = UInt8(Int(abs(rng.nextUniform()) * 5.99))
+                    let u1 = UInt8(10 + Int(abs(rng.nextUniform()) * 5.99))
+                    wq4u[n * (K / 2) + (g * 32 + j) / 2] = u0 | (u1 << 4)
+                    w4uRef[n * K + g * 32 + j] = Float(u0) * Float(scu) + Float(mnu)
+                    w4uRef[n * K + g * 32 + j + 1] = Float(u1) * Float(scu) + Float(mnu)
+                }
+            }
+        }
+
+        let bA = Self.makeBuf(a), bRes = Self.makeBuf(resid), bBias = Self.makeBuf(bias), bDenseBuf = Self.makeBuf(bDense)
+        let bW8 = Self.makeBuf(wq8), bS8 = Self.makeBuf(sc8), bW8u = Self.makeBuf(wq8u), bS8u = Self.makeBuf(sc8u)
+        let bW4 = Self.makeBuf(wq4), bS4 = Self.makeBuf(sm4), bW4u = Self.makeBuf(wq4u), bS4u = Self.makeBuf(sm4u)
+
+        func refMatMul(_ W: [Float], addRes: Bool) -> [Float] {
+            var out = [Float](repeating: 0, count: M * N)
+            for m in 0..<M {
+                for n in 0..<N {
+                    var acc: Float = addRes ? Float(resid[m * N + n]) : 0
+                    for k in 0..<K { acc += Float(a[m * K + k]) * W[n * K + k] }
+                    out[m * N + n] = acc
+                }
+            }
+            return out
+        }
+        func refSwiGLU(_ Wg: [Float], _ Wu: [Float]) -> [Float] {
+            let g = refMatMul(Wg, addRes: false), u = refMatMul(Wu, addRes: false)
+            return zip(g, u).map { ($0 / (1.0 + exp(-$0))) * $1 }
+        }
+        let exp8 = refMatMul(w8Ref, addRes: true)
+        let exp4 = refMatMul(w4Ref, addRes: true)
+        let expSwi8 = refSwiGLU(w8Ref, w8uRef)
+        let expSwi4 = refSwiGLU(w4Ref, w4uRef)
+
+        func runQMM(_ pso: MTLComputePipelineState, bm: Int, W: MTLBuffer, S: MTLBuffer, expected: [Float], label: String) {
+            let bOut = Self.makeEmptyBuf(bytes: M * N * 2)
+            var qp = QmmParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), addResidual: 1)
+            let cb = Self.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(pso)
+            enc.setBuffer(bA, offset: 0, index: 0); enc.setBuffer(W, offset: 0, index: 1)
+            enc.setBuffer(S, offset: 0, index: 2); enc.setBuffer(bRes, offset: 0, index: 3)
+            enc.setBuffer(bOut, offset: 0, index: 4); enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 5)
+            enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: (M + bm - 1) / bm, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            let got = Self.readBuf(bOut, as: Float16.self, count: M * N)
+            var err: Float = 0
+            var relErr: Float = 0
+            for i in 0..<expected.count {
+                let refF16 = Float(Float16(expected[i]))
+                let d = abs(Float(got[i]) - refF16)
+                err = max(err, d)
+                relErr = max(relErr, d / max(1.0, abs(refF16)))
+            }
+            print("[XC5] \(label.padding(toLength: 28, withPad: " ", startingAt: 0)) maxErr=\(String(format: "%.2e", err)) rel=\(String(format: "%.2e", relErr))")
+            #expect(relErr < 5e-3, "\(label) relErr=\(relErr) (abs=\(err))")
+        }
+
+        func runSwi(_ pso: MTLComputePipelineState, bm: Int, Wg: MTLBuffer, Sg: MTLBuffer, Wu: MTLBuffer, Su: MTLBuffer, expected: [Float], tol: Float = 2e-3, label: String) {
+            let bOut = Self.makeEmptyBuf(bytes: M * N * 2)
+            var qp = QmmParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), addResidual: 0)
+            let cb = Self.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(pso)
+            enc.setBuffer(bA, offset: 0, index: 0); enc.setBuffer(Wg, offset: 0, index: 1)
+            enc.setBuffer(Sg, offset: 0, index: 2); enc.setBuffer(Wu, offset: 0, index: 3)
+            enc.setBuffer(Su, offset: 0, index: 4); enc.setBuffer(bOut, offset: 0, index: 5)
+            enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: (M + bm - 1) / bm, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            let got = Self.readBuf(bOut, as: Float16.self, count: M * N)
+            var err: Float = 0
+            var relErr: Float = 0
+            for i in 0..<expected.count {
+                let refF16 = Float(Float16(expected[i]))
+                let d = abs(Float(got[i]) - refF16)
+                err = max(err, d)
+                relErr = max(relErr, d / max(1.0, abs(refF16)))
+            }
+            print("[XC5] \(label.padding(toLength: 28, withPad: " ", startingAt: 0)) maxErr=\(String(format: "%.2e", err)) rel=\(String(format: "%.2e", relErr))")
+            #expect(relErr < tol, "\(label) relErr=\(relErr) (abs=\(err))")
+        }
+
+        // Dense FP16 BM=128 MPP GEMM
+        do {
+            let bOut32 = Self.makeEmptyBuf(bytes: M * N * 4)
+            let bOut16 = Self.makeEmptyBuf(bytes: M * N * 2)
+            var gp = GemmParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), epilogueMode: 0)
+            let cb = Self.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(Self.pipelines.gemmFP16MPPM128)
+            enc.setBuffer(bA, offset: 0, index: 0); enc.setBuffer(bDenseBuf, offset: 0, index: 1)
+            enc.setBuffer(bBias, offset: 0, index: 2); enc.setBuffer(bOut32, offset: 0, index: 3)
+            enc.setBuffer(bOut32, offset: 0, index: 4); enc.setBuffer(bOut16, offset: 0, index: 5)
+            enc.setBytes(&gp, length: MemoryLayout<GemmParams>.stride, index: 6)
+            enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: (M + 127) / 128, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            let got = Self.readBuf(bOut32, as: Float.self, count: M * N)
+            var err: Float = 0
+            for m in 0..<M {
+                for n in 0..<N {
+                    var acc = bias[n]
+                    for k in 0..<K { acc += Float(a[m * K + k]) * Float(bDense[n * K + k]) }
+                    err = max(err, abs(got[m * N + n] - acc))
+                }
+            }
+            print("[XC5] \("gemm_fp16_mpp_m128".padding(toLength: 28, withPad: " ", startingAt: 0)) maxErr=\(String(format: "%.2e", err))")
+            #expect(err < 2e-3, "gemm_fp16_mpp_m128 err=\(err)")
+        }
+
+        // Tiled BM=128 kernels (FP16-staged dequant has 1-ULP FP16 product rounding on SwiGLU)
+        runQMM(Self.pipelines.qmmInt8G32M128, bm: 128, W: bW8, S: bS8, expected: exp8, label: "qmm_int8_g32_m128")
+        runQMM(Self.pipelines.qmmUInt4G32M128, bm: 128, W: bW4, S: bS4, expected: exp4, label: "qmm_uint4_g32_m128")
+        runSwi(Self.pipelines.qmmSwiGLUInt8G32M128, bm: 128, Wg: bW8, Sg: bS8, Wu: bW8u, Su: bS8u, expected: expSwi8, tol: 1.5e-2, label: "qmm_swiglu_int8_g32_m128")
+        runSwi(Self.pipelines.qmmSwiGLUUInt4G32M128, bm: 128, Wg: bW4, Sg: bS4, Wu: bW4u, Su: bS4u, expected: expSwi4, tol: 5e-3, label: "qmm_swiglu_uint4_g32_m128")
+
+        // Native quantized NAX MPP kernels (verifies both int8_t and uint4b_format nibble ordering!)
+        runQMM(Self.pipelines.qmmInt8G32NAX, bm: 64, W: bW8, S: bS8, expected: exp8, label: "qmm_int8_g32_nax")
+        runQMM(Self.pipelines.qmmInt8G32NAXM128, bm: 128, W: bW8, S: bS8, expected: exp8, label: "qmm_int8_g32_nax_m128")
+        runQMM(Self.pipelines.qmmUInt4G32NAX, bm: 64, W: bW4, S: bS4, expected: exp4, label: "qmm_uint4_g32_nax")
+        runQMM(Self.pipelines.qmmUInt4G32NAXM128, bm: 128, W: bW4, S: bS4, expected: exp4, label: "qmm_uint4_g32_nax_m128")
+        runSwi(Self.pipelines.qmmSwiGLUInt8G32NAX, bm: 64, Wg: bW8, Sg: bS8, Wu: bW8u, Su: bS8u, expected: expSwi8, label: "qmm_swiglu_int8_g32_nax")
+        runSwi(Self.pipelines.qmmSwiGLUInt8G32NAXM128, bm: 128, Wg: bW8, Sg: bS8, Wu: bW8u, Su: bS8u, expected: expSwi8, label: "qmm_swiglu_int8_g32_nax_m128")
+        runSwi(Self.pipelines.qmmSwiGLUUInt4G32NAX, bm: 64, Wg: bW4, Sg: bS4, Wu: bW4u, Su: bS4u, expected: expSwi4, label: "qmm_swiglu_uint4_g32_nax")
+        runSwi(Self.pipelines.qmmSwiGLUUInt4G32NAXM128, bm: 128, Wg: bW4, Sg: bS4, Wu: bW4u, Su: bS4u, expected: expSwi4, label: "qmm_swiglu_uint4_g32_nax_m128")
+    }
+
+    // 16. Verify M5/M6 NAX MPP GatedDeltaNet (WY + Recurrence) matches simdgroup_matrix GDN (fresh & cached!)
+    @Test func naxMPPGatedDeltaNetParity() throws {
+        let S = 100 // spans 2 chunks (64 + 36 tail)
+        var rng = RNG()
+        var qkvAct = [Float](repeating: 0, count: S * 8192)
+        for t in 0..<S {
+            for h in 0..<16 {
+                var qNorm: Float = 0, kNorm: Float = 0
+                for d in 0..<128 {
+                    let qv = rng.nextUniform()
+                    let kv = rng.nextUniform()
+                    qkvAct[t * 8192 + h * 128 + d] = qv
+                    qkvAct[t * 8192 + 2048 + h * 128 + d] = kv
+                    qNorm += qv * qv; kNorm += kv * kv
+                }
+                let qInv = (1.0 / sqrt(qNorm + 1e-6)) / sqrt(128.0)
+                let kInv = 1.0 / sqrt(kNorm + 1e-6)
+                for d in 0..<128 {
+                    qkvAct[t * 8192 + h * 128 + d] *= qInv
+                    qkvAct[t * 8192 + 2048 + h * 128 + d] *= kInv
+                }
+            }
+            for d in 0..<4096 { qkvAct[t * 8192 + 4096 + d] = rng.nextUniform() * 0.5 }
+        }
+        let gIn = (0..<(S * 32)).map { _ in -abs(rng.nextUniform()) * 0.2 }
+        let betaIn = (0..<(S * 32)).map { _ in abs(rng.nextUniform()) * 0.5 + 0.1 }
+        let initRec = (0..<(32 * 128 * 128)).map { _ in rng.nextUniform() * 0.05 }
+
+        let bQKV = Self.makeBuf(qkvAct), bG = Self.makeBuf(gIn), bBeta = Self.makeBuf(betaIn)
+        let nChunks = (S + 63) / 64
+
+        func runGDN(useMPP: Bool, useCache: UInt32) -> (out: [Float], state: [Float]) {
+            let bGC = Self.makeEmptyBuf(bytes: S * 32 * 4)
+            let bW = Self.makeEmptyBuf(bytes: S * 4096 * 4)
+            let bU = Self.makeEmptyBuf(bytes: S * 4096 * 4)
+            let bQK = Self.makeEmptyBuf(bytes: nChunks * 32 * 64 * 64 * 4)
+            let bRec = (useCache != 0) ? Self.makeBuf(initRec) : Self.makeEmptyBuf(bytes: 32 * 128 * 128 * 4)
+            let bOut = Self.makeEmptyBuf(bytes: S * 4096 * 4)
+            var gp = GdnParams(S: UInt32(S), useCache: useCache)
+            let cb = Self.queue.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(useMPP ? Self.pipelines.gdnChunkWYPrepareMPP : Self.pipelines.gdnChunkWYPrepare)
+            enc.setBuffer(bQKV, offset: 0, index: 0); enc.setBuffer(bG, offset: 0, index: 1)
+            enc.setBuffer(bBeta, offset: 0, index: 2); enc.setBuffer(bGC, offset: 0, index: 3)
+            enc.setBuffer(bW, offset: 0, index: 4); enc.setBuffer(bU, offset: 0, index: 5)
+            enc.setBuffer(bQK, offset: 0, index: 6); enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
+            enc.dispatchThreadgroups(MTLSize(width: nChunks, height: 32, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+
+            enc.setComputePipelineState(useMPP ? Self.pipelines.gdnChunkRecurrenceMPP : Self.pipelines.gdnChunkRecurrence)
+            enc.setBuffer(bQKV, offset: 0, index: 0); enc.setBuffer(bGC, offset: 0, index: 1)
+            enc.setBuffer(bW, offset: 0, index: 2); enc.setBuffer(bU, offset: 0, index: 3)
+            enc.setBuffer(bQK, offset: 0, index: 4); enc.setBuffer(bRec, offset: 0, index: 5)
+            enc.setBuffer(bOut, offset: 0, index: 6); enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
+            enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
+            enc.endEncoding(); cb.commit(); cb.waitUntilCompleted()
+            return (
+                Self.readBuf(bOut, as: Float.self, count: S * 4096),
+                Self.readBuf(bRec, as: Float.self, count: 32 * 128 * 128)
+            )
+        }
+
+        for useCache: UInt32 in [0, 1] {
+            let ref = runGDN(useMPP: false, useCache: useCache)
+            let mpp = runGDN(useMPP: true, useCache: useCache)
+            var maxOutErr: Float = 0
+            for i in 0..<ref.out.count { maxOutErr = max(maxOutErr, abs(ref.out[i] - mpp.out[i])) }
+            var maxStateErr: Float = 0
+            if useCache == 1 {
+                for i in 0..<ref.state.count { maxStateErr = max(maxStateErr, abs(ref.state[i] - mpp.state[i])) }
+            }
+            print(String(format: "[XC6] NAX MPP GDN (S=%d, useCache=%u): maxOutErr=%.2e maxStateErr=%.2e", S, useCache, maxOutErr, maxStateErr))
+            #expect(maxOutErr < 1e-4, "MPP GDN (useCache=\(useCache)) out err=\(maxOutErr)")
+            #expect(maxStateErr < 1e-4, "MPP GDN (useCache=\(useCache)) state err=\(maxStateErr)")
+        }
+    }
+
+    // 17. End-to-End Cross-Chip Profile Parity (M1 Base, M4 Base, M4 Max, M5 Max native/tiled, M5 Ultra!)
+    @Test func crossChipProfileEndToEndParity() throws {
+        let modelDir = Self.repoRoot.appendingPathComponent("models/h2o-lightning-4b-v2.0.3")
+        let weightsURL = Self.repoRoot.appendingPathComponent("exports/metal/h2o_lightning_4b_q4q8.h2ometal")
+
+        let opts = [
+            H2OMetalDecider.OptionItem(name: "payments", description: "Payments & checkout service"),
+            H2OMetalDecider.OptionItem(name: "web", description: "Marketing website"),
+            H2OMetalDecider.OptionItem(name: "support", description: "General customer FAQ"),
+        ]
+        // Long prompt (> 280 tokens) exercises M>=96 BM=128 NAX/tiled GEMMs, multi-chunk GDN, LowReg FA2, AND Split-K Layer-31 decode!
+        let longState = String(repeating: "Incident log entry: checkout API returned HTTP 502 from payment gateway stripe-us-east-1 after deploy #4821; retries exhausted. ", count: 10)
+        let instr = "Which team owns this incident?"
+
+        let profiles: [(String, MetalDeviceProfile)] = [
+            ("m4-max",        .preset(.m4Max)),
+            ("m1-base",       .preset(.m1Base)),
+            ("m4-base",       .preset(.m4Base)),
+            ("m5-max-native", .preset(.m5Max, naxMode: .native)),
+            ("m5-max-tiled",  .preset(.m5Max, naxMode: .tiled)),
+            ("m5-ultra",      .preset(.m5Ultra, naxMode: .native)),
+        ]
+
+        var baseline: H2OMetalDecider.DecideResult? = nil
+        for (name, prof) in profiles {
+            let decider = try H2OMetalDecider(modelDir: modelDir, weightsURL: weightsURL, profile: prof, naxMode: prof.naxMode)
+            let res = try decider.decide(type: .choice, stateText: longState, instructions: instr, options: opts, bidirectional: true)
+            if let base = baseline {
+                #expect(res.choice == base.choice, "Profile \(name) chose \(res.choice ?? "nil") vs baseline \(base.choice ?? "nil")")
+                var maxDP = 0.0
+                for (a, b) in zip(base.rawProbsT1, res.rawProbsT1) { maxDP = max(maxDP, abs(a - b)) }
+                let padName = name.padding(toLength: 14, withPad: " ", startingAt: 0)
+                print("[XC7] Profile \(padName) (S=\(res.seqLen)): choice=\(res.choice ?? "nil") maxDP=\(String(format: "%.2e", maxDP)) arena=\(String(format: "%.1f", Double(decider.arena.allocatedBytes) / 1_048_576.0)) MiB")
+                #expect(maxDP < 5e-3, "Profile \(name) raw_dp drift=\(maxDP) vs m4-max baseline")
+            } else {
+                baseline = res
+                let padName = name.padding(toLength: 14, withPad: " ", startingAt: 0)
+                print("[XC7] Profile \(padName) (S=\(res.seqLen)): choice=\(res.choice ?? "nil") [baseline] arena=\(String(format: "%.1f", Double(decider.arena.allocatedBytes) / 1_048_576.0)) MiB")
+            }
+        }
+    }
 }

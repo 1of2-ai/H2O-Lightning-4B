@@ -22,7 +22,7 @@ struct H2OLightningCLI {
         guard let cmd = args.first else {
             print("""
             Usage:
-              h2o-lightning-cli <probe|gate-g5|bench> --backend metal --model-dir <dir> --weights <path.h2ometal> [--high-res] [--manifest <path>] [--out <path>]
+              h2o-lightning-cli <probe|gate-g5|bench> --backend metal (--bundle <dir> | --model-dir <dir> --weights <path.h2ometal>) [--profile auto|m1-base|m1-max|m4-base|m4-max|m5-base|m5-max|m5-ultra|m6-base] [--nax-mode auto|native|tiled] [--high-res] [--manifest <path>] [--out <path>]
               h2o-lightning-cli <probe|gate-g5> --backend coreai (--bundle <dir> | --model-dir <dir> --backbone <path> --metadata <path> [--vision <path>]) [--high-res] [--manifest <path>] [--out <path>]
             """)
             exit(0)
@@ -47,13 +47,33 @@ struct H2OLightningCLI {
     static func runMetal(cmd: String, args: [String]) async throws {
         let tInit = ContinuousClock.now
         let highRes = args.contains("--high-res")
+        let naxModeStr = argValue("--nax-mode", in: args) ?? "auto"
+        guard let naxMode = MetalDeviceProfile.NAXKernelMode(rawValue: naxModeStr) else {
+            throw NSError(domain: "H2OLightningCLI", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid --nax-mode '\(naxModeStr)' (expected auto|native|tiled)"])
+        }
+        var overrideProfile: MetalDeviceProfile? = nil
+        if let profStr = argValue("--profile", in: args), profStr != "auto" {
+            guard let preset = MetalDeviceProfile.Preset(rawValue: profStr) else {
+                throw NSError(domain: "H2OLightningCLI", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid --profile '\(profStr)'"])
+            }
+            overrideProfile = MetalDeviceProfile.preset(preset, naxMode: naxMode)
+        }
         let decider: H2OMetalDecider
         if let bundlePath = argValue("--bundle", in: args) {
-            decider = try H2OMetalDecider(bundleDir: URL(fileURLWithPath: bundlePath))
+            decider = try H2OMetalDecider(
+                bundleDir: URL(fileURLWithPath: bundlePath),
+                profile: overrideProfile,
+                naxMode: naxMode
+            )
         } else {
             let modelDir = URL(fileURLWithPath: argValue("--model-dir", in: args) ?? "models/h2o-lightning-4b-v2.0.3")
             let weightsURL = URL(fileURLWithPath: argValue("--weights", in: args) ?? "exports/metal/h2o_lightning_4b_q4q8.h2ometal")
-            decider = try H2OMetalDecider(modelDir: modelDir, weightsURL: weightsURL)
+            decider = try H2OMetalDecider(
+                modelDir: modelDir,
+                weightsURL: weightsURL,
+                profile: overrideProfile,
+                naxMode: naxMode
+            )
         }
         let initMs = elapsedMs(since: tInit)
 
@@ -78,6 +98,10 @@ struct H2OLightningCLI {
             )
             let out: [String: Any] = [
                 "backend": "metal",
+                "gpu_profile": decider.profile.jsonDictionary,
+                "weights_recipe": decider.store.manifest.recipe,
+                "arena_scratch_mib": Double(decider.arena.allocatedBytes) / 1_048_576.0,
+                "vision_scratch_mib": Double(decider.visionEncoder.allocatedScratchBytes) / 1_048_576.0,
                 "init_ms": initMs,
                 "mmap_ms": decider.store.loadSeconds * 1000.0,
                 "two_way_raw_t1": rTwo.rawProbsT1,
@@ -175,6 +199,10 @@ struct H2OLightningCLI {
 
             let payload: [String: Any] = [
                 "backend": "metal",
+                "gpu_profile": decider.profile.jsonDictionary,
+                "weights_recipe": decider.store.manifest.recipe,
+                "arena_scratch_mib": Double(decider.arena.allocatedBytes) / 1_048_576.0,
+                "vision_scratch_mib": Double(decider.visionEncoder.allocatedScratchBytes) / 1_048_576.0,
                 "init_ms": initMs,
                 "mmap_ms": decider.store.loadSeconds * 1000.0,
                 "probe_two_way_raw_t1": pTwo.rawProbsT1,
@@ -260,6 +288,10 @@ struct H2OLightningCLI {
 
             let summary: [String: Any] = [
                 "backend": "metal",
+                "gpu_profile": decider.profile.jsonDictionary,
+                "weights_recipe": decider.store.manifest.recipe,
+                "arena_scratch_mib": Double(decider.arena.allocatedBytes) / 1_048_576.0,
+                "vision_scratch_mib": Double(decider.visionEncoder.allocatedScratchBytes) / 1_048_576.0,
                 "init_ms": initMs,
                 "mmap_ms": decider.store.loadSeconds * 1000.0,
                 "text_seq_len": cold.seqLen,

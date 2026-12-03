@@ -44,6 +44,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
     private let queue: MTLCommandQueue
     private let store: MetalWeightStore
     private let pso: MetalPipelineLibrary
+    public let profile: MetalDeviceProfile
 
     // Cached weight byte offsets
     private let patchW: Int
@@ -93,11 +94,18 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         return bufs.compactMap { $0?.length }.reduce(0, +)
     }
 
-    public init(device: MTLDevice, queue: MTLCommandQueue, store: MetalWeightStore, pipelines: MetalPipelineLibrary) throws {
+    public init(
+        device: MTLDevice,
+        queue: MTLCommandQueue,
+        store: MetalWeightStore,
+        pipelines: MetalPipelineLibrary,
+        profile: MetalDeviceProfile? = nil
+    ) throws {
         self.device = device
         self.queue = queue
         self.store = store
         self.pso = pipelines
+        self.profile = try profile ?? MetalDeviceProfile.detect(device: device)
 
         self.patchW = try store.tensor("V.patch_embed.w").offset
         self.patchB = try store.tensor("V.patch_embed.b").offset
@@ -266,13 +274,15 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         enc.dispatchThreads(MTLSize(width: bucket.width, height: bucket.height, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
 
-        // Helper for MPP FP16 -> FP32/FP16 GEMM
+        // Helper for MPP FP16 -> FP32/FP16 GEMM (BM=128 on M5/M6 NAX for 2x weight reuse!)
         func encodeGemm(
             A: MTLBuffer, wOff: Int, bOff: Int, resid: MTLBuffer,
             out32: MTLBuffer, out16: MTLBuffer, M: Int, Ndim: Int, K: Int, mode: UInt32
         ) {
             var gp = GemmParams(M: UInt32(M), N: UInt32(Ndim), K: UInt32(K), epilogueMode: mode)
-            enc.setComputePipelineState(pso.gemmFP16MPP)
+            let useM128 = profile.useNAXKernels && M >= 128
+            let bm = useM128 ? 128 : 64
+            enc.setComputePipelineState(useM128 ? pso.gemmFP16MPPM128 : pso.gemmFP16MPP)
             enc.setBuffer(A, offset: 0, index: 0)
             enc.setBuffer(wBuf, offset: wOff, index: 1)
             enc.setBuffer(wBuf, offset: bOff, index: 2)
@@ -280,7 +290,7 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             enc.setBuffer(out32, offset: 0, index: 4)
             enc.setBuffer(out16, offset: 0, index: 5)
             enc.setBytes(&gp, length: MemoryLayout<GemmParams>.stride, index: 6)
-            enc.dispatchThreadgroups(MTLSize(width: (Ndim + 63) / 64, height: (M + 63) / 64, depth: 1),
+            enc.dispatchThreadgroups(MTLSize(width: (Ndim + 63) / 64, height: (M + bm - 1) / bm, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
         }
 
