@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -84,15 +85,7 @@ def row_and_global_cosine(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
 
 
 @torch.no_grad()
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--model-dir", default="models/h2o-lightning-4b-v2.0.3")
-    ap.add_argument("--aimodel", default="exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel")
-    ap.add_argument("--aot", default="")
-    ap.add_argument("--buckets", default="s448,l960x544,p544x960,s896")
-    ap.add_argument("--out", default="work/gate_vision_g1.json")
-    args = ap.parse_args()
-
+async def run_gate(args: argparse.Namespace) -> None:
     bnames = [x.strip() for x in args.buckets.split(",") if x.strip()]
     buckets = [VISION_BUCKETS_BY_NAME[b] for b in bnames]
     images = make_test_images()
@@ -109,17 +102,17 @@ def main() -> None:
     ours_vis = Qwen35VisionEncoderFP16W32.from_local_checkpoint(args.model_dir).to("mps")
 
     # 3. Load Core AI vision model (AOT if provided, else JIT .aimodel)
-    asset_path = Path(args.aot) if args.aot else Path(args.aimodel)
+    asset_path = (Path(args.aot) if args.aot else Path(args.aimodel)).resolve()
     opts = (
         crt.SpecializationOptions.default()
         if asset_path.suffix == ".aimodelc"
-        else crt.SpecializationOptions(preferred_compute_unit_kind=crt.ComputeUnitKind.GPU)
+        else crt.SpecializationOptions.from_preferred_compute_unit_kind(crt.ComputeUnitKind.gpu())
     )
-    print(f"Loading Core AI vision asset: {asset_path}")
+    print(f"Loading Core AI vision asset: {asset_path}", flush=True)
     t0 = time.time()
-    ai_model = crt.AIModel(str(asset_path), options=opts)
+    ai_model = await crt.AIModel.load(str(asset_path), specialization_options=opts)
     load_s = time.time() - t0
-    print(f"Loaded Core AI vision asset in {load_s:.2f}s")
+    print(f"Loaded Core AI vision asset in {load_s:.2f}s (functions={ai_model.function_names})", flush=True)
 
     records = []
     worst_img_all = 1.0
@@ -132,22 +125,24 @@ def main() -> None:
             patches = preprocess_image_to_patches(img, b, use_pillow_native=True)
 
             # HF FP32 reference
-            pv = torch.from_numpy(patches).to("mps")
-            grid = torch.tensor([b.grid_thw], dtype=torch.long, device="mps")
-            ref_out = hf_vis(pv, grid_thw=grid)
-            ref = (ref_out.pooler_output if hasattr(ref_out, "pooler_output") else ref_out).cpu().numpy()
+            with torch.no_grad():
+                pv = torch.from_numpy(patches).to("mps")
+                grid = torch.tensor([b.grid_thw], dtype=torch.long, device="mps")
+                ref_out = hf_vis(pv, grid_thw=grid)
+                ref = (ref_out.pooler_output if hasattr(ref_out, "pooler_output") else ref_out).detach().cpu().numpy()
 
-            # Eager fp16w32
-            eager = ours_vis(pv).float().cpu().numpy()
+                # Eager fp16w32
+                eager = ours_vis(pv).float().detach().cpu().numpy()
             eg_cos, eg_row = row_and_global_cosine(eager, ref)
 
             # Core AI runtime
-            out_buf = np.empty((b.num_tokens, 2560), dtype=np.float16)
+            in_arr = crt.NDArray(np.ascontiguousarray(patches, dtype=np.float32))
             # Warmup + timed
-            fn(inputs={"patches": patches}, outputs={"image_embeds": out_buf})
+            _ = await fn(inputs={"patches": in_arr})
             t1 = time.time()
-            fn(inputs={"patches": patches}, outputs={"image_embeds": out_buf})
+            out_dict = await fn(inputs={"patches": in_arr})
             ms = (time.time() - t1) * 1000.0
+            out_buf = out_dict["image_embeds"].numpy()
             ca_cos, ca_row = row_and_global_cosine(out_buf.astype(np.float32), ref)
 
             worst_img_all = min(worst_img_all, ca_cos)
@@ -164,7 +159,8 @@ def main() -> None:
             records.append(rec)
             print(
                 f"[{b.name:8s} | {img_name:20s}] eager={eg_cos:.7f}/{eg_row:.6f} "
-                f"coreai={ca_cos:.7f}/{ca_row:.6f} ({ms:.1f} ms)"
+                f"coreai={ca_cos:.7f}/{ca_row:.6f} ({ms:.1f} ms)",
+                flush=True,
             )
 
     # Red arm: raster-order patches must fail badly!
@@ -173,12 +169,13 @@ def main() -> None:
     im0 = images["desktop_ui_16x9"]
     good_p = preprocess_image_to_patches(im0, b0)
     bad_p = make_raster_patches_red_arm(im0, b0)
-    ref0 = hf_vis(torch.from_numpy(good_p).to("mps"), grid_thw=torch.tensor([b0.grid_thw], dtype=torch.long, device="mps"))
-    ref0 = (ref0.pooler_output if hasattr(ref0, "pooler_output") else ref0).cpu().numpy()
-    bad_out = np.empty((b0.num_tokens, 2560), dtype=np.float16)
-    fn0(inputs={"patches": bad_p}, outputs={"image_embeds": bad_out})
+    with torch.no_grad():
+        ref0 = hf_vis(torch.from_numpy(good_p).to("mps"), grid_thw=torch.tensor([b0.grid_thw], dtype=torch.long, device="mps"))
+        ref0 = (ref0.pooler_output if hasattr(ref0, "pooler_output") else ref0).detach().cpu().numpy()
+    bad_dict = await fn0(inputs={"patches": crt.NDArray(np.ascontiguousarray(bad_p, dtype=np.float32))})
+    bad_out = bad_dict["image_embeds"].numpy()
     red_cos, red_row = row_and_global_cosine(bad_out.astype(np.float32), ref0)
-    print(f"[RED ARM raster patches | {b0.name}] cos={red_cos:.6f}, worst_row={red_row:.6f}")
+    print(f"[RED ARM raster patches | {b0.name}] cos={red_cos:.6f}, worst_row={red_row:.6f}", flush=True)
 
     passed = worst_img_all >= 0.9999 and worst_row_all >= 0.9995 and red_cos < 0.95
     report = {
@@ -193,8 +190,19 @@ def main() -> None:
     }
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(report, indent=2))
-    print(f"Gate G1 {'PASS' if passed else 'FAIL'}! Worst img={worst_img_all:.7f}, worst row={worst_row_all:.6f}")
+    print(f"Gate G1 {'PASS' if passed else 'FAIL'}! Worst img={worst_img_all:.7f}, worst row={worst_row_all:.6f}", flush=True)
     assert passed, "Gate G1 FAILED!"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", default="models/h2o-lightning-4b-v2.0.3")
+    ap.add_argument("--aimodel", default="exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel")
+    ap.add_argument("--aot", default="")
+    ap.add_argument("--buckets", default="s448,l960x544,p544x960,s896")
+    ap.add_argument("--out", default="work/gate_vision_g1.json")
+    args = ap.parse_args()
+    asyncio.run(run_gate(args))
 
 
 if __name__ == "__main__":

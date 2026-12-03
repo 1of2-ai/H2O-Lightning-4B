@@ -172,7 +172,7 @@ class Qwen35VisionEncoderFP16W32(nn.Module):
             )
             pos_embeds = (F.embedding(bi_idx, self._pos_embed_raw) * bi_w[:, :, None]).sum(0).to(torch.float32)
 
-            pos_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size)
+            pos_ids = get_vision_position_ids(grid_thw, self.spatial_merge_size).to(self._rotary.inv_freq.device)
             rot = self._rotary(pos_ids).reshape(bucket.num_patches, -1)
             emb = torch.cat((rot, rot), dim=-1)
             cos = emb.cos().unsqueeze(1).to(torch.float32)  # [N, 1, head_dim]
