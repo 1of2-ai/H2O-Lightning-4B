@@ -1,6 +1,6 @@
 {
-  "backbone": "exports/backbone/aot_macos_h16c/h2o_lightning_4b_backbone_q4km_attn6.h16c.aimodelc",
-  "vision": "exports/vision/aot_mac/h2o_lightning_4b_vision_fp16w32.h16c.aimodelc",
+  "backbone": "exports/backbone/h2o_lightning_4b_backbone_q4km_attn6.aimodel",
+  "vision": "exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel",
   "g2_probe": {
     "two_way_raw_probs_t1": [
       0.728837,
@@ -30,7 +30,7 @@
     "separation_max_abs": 0.206663,
     "drift_two_way_raw": 0.018743,
     "drift_two_way_yfr": 0.026467,
-    "backbone_ms": 16868.24,
+    "backbone_ms": 16198.09,
     "passed": true
   },
   "red_arms": {
@@ -84,7 +84,7 @@
           ],
           "min_res_cosine": 0.987923,
           "vision_ms": 0.0,
-          "backbone_ms": 170.56,
+          "backbone_ms": 171.5,
           "coreai_answer": {
             "type": "choice",
             "choice": "payments",
@@ -126,7 +126,7 @@
           ],
           "min_res_cosine": 0.977834,
           "vision_ms": 0.0,
-          "backbone_ms": 170.35,
+          "backbone_ms": 171.73,
           "coreai_answer": {
             "type": "noul",
             "noul": 0.801,
@@ -156,7 +156,7 @@
           ],
           "min_res_cosine": 0.989117,
           "vision_ms": 0.0,
-          "backbone_ms": 170.91,
+          "backbone_ms": 172.19,
           "coreai_answer": {
             "type": "score",
             "score": 0.2766306638240643,
@@ -210,7 +210,7 @@
           ],
           "min_res_cosine": 0.98713,
           "vision_ms": 0.0,
-          "backbone_ms": 17531.25,
+          "backbone_ms": 16800.91,
           "coreai_answer": {
             "type": "choice",
             "choice": "dept_31",
@@ -326,7 +326,7 @@
           ],
           "min_res_cosine": 0.970655,
           "vision_ms": 0.0,
-          "backbone_ms": 169.03,
+          "backbone_ms": 174.47,
           "coreai_answer": {
             "type": "choice",
             "choice": "idk",
@@ -382,7 +382,7 @@
           ],
           "min_res_cosine": 0.978562,
           "vision_ms": 0.0,
-          "backbone_ms": 169.24,
+          "backbone_ms": 173.39,
           "coreai_answer": {
             "type": "noul",
             "noul": 0.04778689140279751,
@@ -412,7 +412,7 @@
           ],
           "min_res_cosine": 0.984451,
           "vision_ms": 0.0,
-          "backbone_ms": 18892.73,
+          "backbone_ms": 20813.74,
           "coreai_answer": {
             "type": "choice",
             "choice": "wal",
@@ -455,8 +455,8 @@
             0.989076
           ],
           "min_res_cosine": 0.982105,
-          "vision_ms": 265.14,
-          "backbone_ms": 642.79,
+          "vision_ms": 205.89,
+          "backbone_ms": 490.46,
           "coreai_answer": {
             "type": "choice",
             "choice": "retry_pay",
@@ -497,8 +497,8 @@
             0.984769
           ],
           "min_res_cosine": 0.974612,
-          "vision_ms": 203.26,
-          "backbone_ms": 492.72,
+          "vision_ms": 182.93,
+          "backbone_ms": 477.62,
           "coreai_answer": {
             "type": "choice",
             "choice": "paid_1220",
@@ -539,8 +539,8 @@
             0.993755
           ],
           "min_res_cosine": 0.984384,
-          "vision_ms": 298.63,
-          "backbone_ms": 23017.2,
+          "vision_ms": 278.66,
+          "backbone_ms": 18321.83,
           "coreai_answer": {
             "type": "choice",
             "choice": "2",
@@ -599,15 +599,15 @@
           "iou_vs_oracle": 0.9541,
           "iou_vs_gt": 0.9604,
           "oracle_iou_vs_gt": 0.9251,
-          "coreai_confidence": 0.997625,
+          "coreai_confidence": 0.997626,
           "oracle_confidence": 0.999091,
-          "confidence_delta": 0.00147,
+          "confidence_delta": 0.00146,
           "coreai_present": 0.991684,
           "oracle_present": 0.99354,
           "present_delta": 0.00186,
-          "vision_ms": 1194.48,
-          "box_decode_ms": 61847.79,
-          "present_ms": 7191.48
+          "vision_ms": 188.75,
+          "box_decode_ms": 53723.17,
+          "present_ms": 698.09
         },
         {
           "id": "dev_box_receipt_badge",
@@ -635,15 +635,15 @@
           "iou_vs_oracle": 1.0,
           "iou_vs_gt": 0.975,
           "oracle_iou_vs_gt": 0.975,
-          "coreai_confidence": 0.994987,
+          "coreai_confidence": 0.99499,
           "oracle_confidence": 0.998618,
           "confidence_delta": 0.00363,
           "coreai_present": 0.979511,
           "oracle_present": 0.984391,
           "present_delta": 0.00488,
-          "vision_ms": 784.92,
-          "box_decode_ms": 2838.53,
-          "present_ms": 787.08
+          "vision_ms": 189.98,
+          "box_decode_ms": 1925.02,
+          "present_ms": 633.07
         }
       ]
     },
@@ -675,7 +675,7 @@
           ],
           "min_res_cosine": 0.982884,
           "vision_ms": 0.0,
-          "backbone_ms": 191.26,
+          "backbone_ms": 187.86,
           "coreai_answer": {
             "type": "choice",
             "choice": "pct15",
@@ -719,7 +719,7 @@
           ],
           "min_res_cosine": 0.979894,
           "vision_ms": 0.0,
-          "backbone_ms": 187.23,
+          "backbone_ms": 171.34,
           "coreai_answer": {
             "type": "noul",
             "noul": 0.9842795728535211,
@@ -749,7 +749,7 @@
           ],
           "min_res_cosine": 0.985427,
           "vision_ms": 0.0,
-          "backbone_ms": 183.09,
+          "backbone_ms": 181.66,
           "coreai_answer": {
             "type": "score",
             "score": 3.743043323703367,
@@ -807,7 +807,7 @@
           ],
           "min_res_cosine": 0.984671,
           "vision_ms": 0.0,
-          "backbone_ms": 182.56,
+          "backbone_ms": 180.0,
           "coreai_answer": {
             "type": "choice",
             "choice": "b",
@@ -850,8 +850,8 @@
             0.983017
           ],
           "min_res_cosine": 0.975494,
-          "vision_ms": 221.63,
-          "backbone_ms": 491.44,
+          "vision_ms": 199.45,
+          "backbone_ms": 467.56,
           "coreai_answer": {
             "type": "noul",
             "noul": 0.021505809530944556,
@@ -880,8 +880,8 @@
             0.987861
           ],
           "min_res_cosine": 0.981632,
-          "vision_ms": 204.37,
-          "backbone_ms": 492.09,
+          "vision_ms": 189.7,
+          "backbone_ms": 467.63,
           "coreai_answer": {
             "type": "choice",
             "choice": "pacific_refund",
@@ -922,8 +922,8 @@
             0.992644
           ],
           "min_res_cosine": 0.981711,
-          "vision_ms": 174.82,
-          "backbone_ms": 494.33,
+          "vision_ms": 153.85,
+          "backbone_ms": 469.67,
           "coreai_answer": {
             "type": "choice",
             "choice": "3",
@@ -982,15 +982,15 @@
           "iou_vs_oracle": 0.9391,
           "iou_vs_gt": 0.972,
           "oracle_iou_vs_gt": 0.9407,
-          "coreai_confidence": 0.989546,
+          "coreai_confidence": 0.989589,
           "oracle_confidence": 0.994891,
-          "confidence_delta": 0.00534,
+          "confidence_delta": 0.0053,
           "coreai_present": 0.990514,
           "oracle_present": 0.993406,
           "present_delta": 0.00289,
-          "vision_ms": 192.38,
-          "box_decode_ms": 2663.75,
-          "present_ms": 772.74
+          "vision_ms": 177.6,
+          "box_decode_ms": 2255.89,
+          "present_ms": 853.06
         },
         {
           "id": "ho_box_refund_badge",
@@ -1018,15 +1018,15 @@
           "iou_vs_oracle": 0.9721,
           "iou_vs_gt": 0.9809,
           "oracle_iou_vs_gt": 0.9692,
-          "coreai_confidence": 0.997041,
+          "coreai_confidence": 0.997048,
           "oracle_confidence": 0.999173,
-          "confidence_delta": 0.00213,
+          "confidence_delta": 0.00212,
           "coreai_present": 0.977714,
           "oracle_present": 0.984204,
           "present_delta": 0.00649,
-          "vision_ms": 186.22,
-          "box_decode_ms": 1830.42,
-          "present_ms": 462.24
+          "vision_ms": 190.11,
+          "box_decode_ms": 1946.93,
+          "present_ms": 690.6
         },
         {
           "id": "ho_box_absent_target",
@@ -1049,15 +1049,15 @@
           "iou_vs_oracle": 1.0,
           "iou_vs_gt": null,
           "oracle_iou_vs_gt": null,
-          "coreai_confidence": 0.774955,
+          "coreai_confidence": 0.774795,
           "oracle_confidence": 0.846024,
-          "confidence_delta": 0.07107,
+          "confidence_delta": 0.07123,
           "coreai_present": 0.044349,
           "oracle_present": 0.034188,
           "present_delta": 0.01016,
-          "vision_ms": 75.2,
-          "box_decode_ms": 1514.91,
-          "present_ms": 459.08
+          "vision_ms": 78.54,
+          "box_decode_ms": 1597.98,
+          "present_ms": 466.69
         }
       ]
     }

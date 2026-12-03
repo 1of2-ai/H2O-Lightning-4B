@@ -7,9 +7,9 @@
   "probe_yfr_diff": 0.0019407074558293047,
   "decide_matches": "17/17",
   "box_exact_matches": "5/5",
-  "warm_backbone_ms_median": 166.0,
-  "warm_backbone_ms_min": 161.77,
-  "elapsed_seconds": 146.36,
+  "warm_backbone_ms_median": 167.1,
+  "warm_backbone_ms_min": 162.97,
+  "elapsed_seconds": 144.95,
   "decide_diffs": [
     {
       "id": "dev_t_choice_ops",
@@ -17,7 +17,7 @@
       "choice_match": true,
       "swift_vs_python_dp": 6.946801586193985e-06,
       "vision_ms": 0.0,
-      "backbone_ms": 16667.33
+      "backbone_ms": 15305.4
     },
     {
       "id": "dev_t_noul_outage",
@@ -25,7 +25,7 @@
       "choice_match": true,
       "swift_vs_python_dp": 0.0,
       "vision_ms": 0.0,
-      "backbone_ms": 163.23
+      "backbone_ms": 167.0
     },
     {
       "id": "dev_t_score_urgency",
@@ -33,7 +33,7 @@
       "choice_match": true,
       "swift_vs_python_dp": 1.1102230246251565e-16,
       "vision_ms": 0.0,
-      "backbone_ms": 162.39
+      "backbone_ms": 167.1
     },
     {
       "id": "dev_t_wide40",
@@ -41,15 +41,15 @@
       "choice_match": true,
       "swift_vs_python_dp": 0.0003439283501477375,
       "vision_ms": 0.0,
-      "backbone_ms": 17037.12
+      "backbone_ms": 15851.48
     },
     {
       "id": "dev_t_idk_unanswerable",
       "split": "dev",
       "choice_match": true,
-      "swift_vs_python_dp": 0.00023004597499665103,
+      "swift_vs_python_dp": 0.0002300459749966649,
       "vision_ms": 0.0,
-      "backbone_ms": 167.9
+      "backbone_ms": 167.34
     },
     {
       "id": "dev_t_control_escape",
@@ -57,7 +57,7 @@
       "choice_match": true,
       "swift_vs_python_dp": 7.167052029722482e-05,
       "vision_ms": 0.0,
-      "backbone_ms": 166.0
+      "backbone_ms": 166.48
     },
     {
       "id": "dev_t_long_2k",
@@ -65,31 +65,31 @@
       "choice_match": true,
       "swift_vs_python_dp": 7.602665587191915e-06,
       "vision_ms": 0.0,
-      "backbone_ms": 19111.45
+      "backbone_ms": 16967.0
     },
     {
       "id": "dev_v_desktop_16x9",
       "split": "dev",
       "choice_match": true,
       "swift_vs_python_dp": 4.3191048497370765e-05,
-      "vision_ms": 169.81,
-      "backbone_ms": 450.96
+      "vision_ms": 174.82,
+      "backbone_ms": 459.28
     },
     {
       "id": "dev_v_receipt_9x16",
       "split": "dev",
       "choice_match": true,
       "swift_vs_python_dp": 3.558370346157247e-06,
-      "vision_ms": 165.67,
-      "backbone_ms": 450.63
+      "vision_ms": 169.41,
+      "backbone_ms": 456.48
     },
     {
       "id": "dev_v_multi4_images",
       "split": "dev",
       "choice_match": true,
       "swift_vs_python_dp": 0.0005377693859074384,
-      "vision_ms": 248.02,
-      "backbone_ms": 19158.25
+      "vision_ms": 252.1,
+      "backbone_ms": 16448.1
     },
     {
       "id": "ho_t_choice_policy",
@@ -97,7 +97,7 @@
       "choice_match": true,
       "swift_vs_python_dp": 1.545736491559424e-05,
       "vision_ms": 0.0,
-      "backbone_ms": 162.39
+      "backbone_ms": 164.84
     },
     {
       "id": "ho_t_noul_custom",
@@ -105,7 +105,7 @@
       "choice_match": true,
       "swift_vs_python_dp": 1.3065230164088781e-05,
       "vision_ms": 0.0,
-      "backbone_ms": 161.77
+      "backbone_ms": 163.53
     },
     {
       "id": "ho_t_score_risk",
@@ -113,7 +113,7 @@
       "choice_match": true,
       "swift_vs_python_dp": 0.00014904672385693263,
       "vision_ms": 0.0,
-      "backbone_ms": 162.25
+      "backbone_ms": 162.97
     },
     {
       "id": "ho_t_math_logic",
@@ -121,31 +121,31 @@
       "choice_match": true,
       "swift_vs_python_dp": 0.0008960984921497772,
       "vision_ms": 0.0,
-      "backbone_ms": 161.82
+      "backbone_ms": 163.08
     },
     {
       "id": "ho_v_desktop_16x9",
       "split": "heldout",
       "choice_match": true,
       "swift_vs_python_dp": 1.057213176184138e-05,
-      "vision_ms": 170.84,
-      "backbone_ms": 446.63
+      "vision_ms": 171.59,
+      "backbone_ms": 447.76
     },
     {
       "id": "ho_v_invoice_9x16",
       "split": "heldout",
       "choice_match": true,
       "swift_vs_python_dp": 1.311752630739349e-06,
-      "vision_ms": 169.56,
-      "backbone_ms": 448.81
+      "vision_ms": 168.94,
+      "backbone_ms": 450.01
     },
     {
       "id": "ho_v_multi2_compare",
       "split": "heldout",
       "choice_match": true,
       "swift_vs_python_dp": 0.00030590844470956835,
-      "vision_ms": 127.55,
-      "backbone_ms": 449.47
+      "vision_ms": 149.0,
+      "backbone_ms": 448.92
     }
   ],
   "box_diffs": [
@@ -166,7 +166,7 @@
         "bottom": 0.812
       },
       "present_diff": 0.0,
-      "confidence_diff": 2.9999999999752447e-06
+      "confidence_diff": 5.000000000032756e-06
     },
     {
       "id": "dev_box_receipt_badge",
@@ -185,7 +185,7 @@
         "bottom": 0.922
       },
       "present_diff": 0.0,
-      "confidence_diff": 1.5000000000098268e-05
+      "confidence_diff": 8.000000000008e-06
     },
     {
       "id": "ho_box_enable_2fa",
@@ -204,7 +204,7 @@
         "bottom": 0.778
       },
       "present_diff": 7.299999999998974e-05,
-      "confidence_diff": 4.000000000004e-06
+      "confidence_diff": 3.2000000000032e-05
     },
     {
       "id": "ho_box_refund_badge",
@@ -223,7 +223,7 @@
         "bottom": 0.922
       },
       "present_diff": 0.0,
-      "confidence_diff": 1.2000000000012001e-05
+      "confidence_diff": 3.000000000086267e-06
     },
     {
       "id": "ho_box_absent_target",
@@ -242,7 +242,7 @@
         "bottom": 1.0
       },
       "present_diff": 0.0,
-      "confidence_diff": 0.00021199999999998997
+      "confidence_diff": 0.0005330000000000057
     }
   ]
 }

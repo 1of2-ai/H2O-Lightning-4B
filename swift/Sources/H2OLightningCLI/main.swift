@@ -19,21 +19,25 @@ struct H2OLightningCLI {
 
     static func run(args: [String]) async throws {
         guard let cmd = args.first else {
-            print("Usage: h2o-lightning-cli <probe|gate-g5> --model-dir <dir> --backbone <path> --metadata <path> [--vision <path>] [--manifest <path>] [--out <path>]")
+            print("Usage: h2o-lightning-cli <probe|gate-g5> (--bundle <dir> | --model-dir <dir> --backbone <path> --metadata <path> [--vision <path>]) [--high-res] [--manifest <path>] [--out <path>]")
             exit(0)
         }
-        let modelDir = URL(fileURLWithPath: argValue("--model-dir", in: args) ?? "models/h2o-lightning-4b-v2.0.3")
-        let backboneURL = URL(fileURLWithPath: argValue("--backbone", in: args)!)
-        let metadataURL = URL(fileURLWithPath: argValue("--metadata", in: args)!)
-        let visionURL = argValue("--vision", in: args).map { URL(fileURLWithPath: $0) }
         let highRes = args.contains("--high-res")
-
-        let decider = try await H2ODecider(
-            modelDir: modelDir,
-            backboneURL: backboneURL,
-            metadataURL: metadataURL,
-            visionURL: visionURL
-        )
+        let decider: H2ODecider
+        if let bundlePath = argValue("--bundle", in: args) {
+            decider = try await H2ODecider(bundleDir: URL(fileURLWithPath: bundlePath))
+        } else {
+            let modelDir = URL(fileURLWithPath: argValue("--model-dir", in: args) ?? "models/h2o-lightning-4b-v2.0.3")
+            let backboneURL = URL(fileURLWithPath: argValue("--backbone", in: args)!)
+            let metadataURL = URL(fileURLWithPath: argValue("--metadata", in: args)!)
+            let visionURL = argValue("--vision", in: args).map { URL(fileURLWithPath: $0) }
+            decider = try await H2ODecider(
+                modelDir: modelDir,
+                backboneURL: backboneURL,
+                metadataURL: metadataURL,
+                visionURL: visionURL
+            )
+        }
 
         if cmd == "probe" {
             let stateText = #"{"probe":"Müller — ü","lines":["first","second"],"note":"  padded\n"}"#

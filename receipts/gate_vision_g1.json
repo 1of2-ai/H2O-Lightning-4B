@@ -1,8 +1,8 @@
 {
-  "asset": "/Users/mlockyer/Downloads/H2O-Lightning-4B/exports/vision/aot_mac/h2o_lightning_4b_vision_fp16w32.h16c.aimodelc",
-  "load_seconds": 0.0,
-  "worst_image_cosine": 0.9999999774484525,
-  "worst_row_cosine": 0.9999998342325992,
+  "asset": "/Users/mlockyer/Downloads/H2O-Lightning-4B/exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel",
+  "load_seconds": 4.81,
+  "worst_image_cosine": 0.9999999772845448,
+  "worst_row_cosine": 0.9999997214540821,
   "red_arm_raster_cosine": 0.4103736678911498,
   "red_arm_raster_worst_row": 0.1797719373889823,
   "passed": true,
@@ -14,7 +14,7 @@
       "eager_worst_row": 0.9999999462200622,
       "coreai_cos": 0.9999999781551762,
       "coreai_worst_row": 0.9999999614227325,
-      "latency_ms": 60.7
+      "latency_ms": 70.01
     },
     {
       "bucket": "s448",
@@ -23,7 +23,7 @@
       "eager_worst_row": 0.9999999592660617,
       "coreai_cos": 0.9999999780649014,
       "coreai_worst_row": 0.9999999491042891,
-      "latency_ms": 60.25
+      "latency_ms": 70.2
     },
     {
       "bucket": "s448",
@@ -32,7 +32,7 @@
       "eager_worst_row": 0.9999999643046013,
       "coreai_cos": 0.9999999789908208,
       "coreai_worst_row": 0.9999999642725108,
-      "latency_ms": 60.3
+      "latency_ms": 71.89
     },
     {
       "bucket": "l960x544",
@@ -41,7 +41,7 @@
       "eager_worst_row": 0.9999999578709077,
       "coreai_cos": 0.9999999784341006,
       "coreai_worst_row": 0.9999999587184012,
-      "latency_ms": 164.18
+      "latency_ms": 182.16
     },
     {
       "bucket": "l960x544",
@@ -50,7 +50,7 @@
       "eager_worst_row": 0.9999999555507694,
       "coreai_cos": 0.9999999782525544,
       "coreai_worst_row": 0.9999999527171766,
-      "latency_ms": 161.9
+      "latency_ms": 187.41
     },
     {
       "bucket": "l960x544",
@@ -59,7 +59,7 @@
       "eager_worst_row": 0.9999999582713897,
       "coreai_cos": 0.999999977897653,
       "coreai_worst_row": 0.9999999606134242,
-      "latency_ms": 163.76
+      "latency_ms": 211.48
     },
     {
       "bucket": "p544x960",
@@ -68,7 +68,7 @@
       "eager_worst_row": 0.9999999083314118,
       "coreai_cos": 0.9999999774484525,
       "coreai_worst_row": 0.9999998342325992,
-      "latency_ms": 162.54
+      "latency_ms": 202.06
     },
     {
       "bucket": "p544x960",
@@ -77,7 +77,7 @@
       "eager_worst_row": 0.9999999457892986,
       "coreai_cos": 0.9999999785555966,
       "coreai_worst_row": 0.9999999400452603,
-      "latency_ms": 163.47
+      "latency_ms": 203.34
     },
     {
       "bucket": "p544x960",
@@ -86,7 +86,7 @@
       "eager_worst_row": 0.9999999609261729,
       "coreai_cos": 0.9999999784205742,
       "coreai_worst_row": 0.9999999609478927,
-      "latency_ms": 163.87
+      "latency_ms": 200.74
     },
     {
       "bucket": "s896",
@@ -95,7 +95,7 @@
       "eager_worst_row": 0.999999923796244,
       "coreai_cos": 0.9999999781199655,
       "coreai_worst_row": 0.9999999456054816,
-      "latency_ms": 421.76
+      "latency_ms": 486.53
     },
     {
       "bucket": "s896",
@@ -104,7 +104,7 @@
       "eager_worst_row": 0.999999951562551,
       "coreai_cos": 0.9999999778676586,
       "coreai_worst_row": 0.9999999183002495,
-      "latency_ms": 415.38
+      "latency_ms": 498.46
     },
     {
       "bucket": "s896",
@@ -113,7 +113,61 @@
       "eager_worst_row": 0.9999999614790716,
       "coreai_cos": 0.9999999782342865,
       "coreai_worst_row": 0.9999999434247907,
-      "latency_ms": 414.93
+      "latency_ms": 486.12
+    },
+    {
+      "bucket": "l1280x736",
+      "image": "desktop_ui_16x9",
+      "eager_cos": 0.9999999776839288,
+      "eager_worst_row": 0.9999999457418896,
+      "coreai_cos": 0.9999999777698276,
+      "coreai_worst_row": 0.9999999527962983,
+      "latency_ms": 1233.9
+    },
+    {
+      "bucket": "l1280x736",
+      "image": "mobile_receipt_9x16",
+      "eager_cos": 0.999999978056377,
+      "eager_worst_row": 0.9999999020617463,
+      "coreai_cos": 0.9999999780609792,
+      "coreai_worst_row": 0.9999998656783577,
+      "latency_ms": 659.56
+    },
+    {
+      "bucket": "l1280x736",
+      "image": "square_chart_1x1",
+      "eager_cos": 0.9999999782284896,
+      "eager_worst_row": 0.9999999531791361,
+      "coreai_cos": 0.9999999782932437,
+      "coreai_worst_row": 0.9999999441893009,
+      "latency_ms": 664.01
+    },
+    {
+      "bucket": "p736x1280",
+      "image": "desktop_ui_16x9",
+      "eager_cos": 0.999999977278045,
+      "eager_worst_row": 0.9999996333047971,
+      "coreai_cos": 0.9999999772845448,
+      "coreai_worst_row": 0.9999997214540821,
+      "latency_ms": 651.19
+    },
+    {
+      "bucket": "p736x1280",
+      "image": "mobile_receipt_9x16",
+      "eager_cos": 0.9999999784029668,
+      "eager_worst_row": 0.9999999599385097,
+      "coreai_cos": 0.9999999783808999,
+      "coreai_worst_row": 0.9999999619375524,
+      "latency_ms": 639.49
+    },
+    {
+      "bucket": "p736x1280",
+      "image": "square_chart_1x1",
+      "eager_cos": 0.9999999784299496,
+      "eager_worst_row": 0.9999999575494934,
+      "coreai_cos": 0.9999999783939114,
+      "coreai_worst_row": 0.9999999543832057,
+      "latency_ms": 655.62
     }
   ]
 }
