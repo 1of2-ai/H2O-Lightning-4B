@@ -36,7 +36,7 @@ struct H2OLightningCLI {
             } else {
                 throw NSError(
                     domain: "H2OLightningCLI", code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "The --backend coreai reference engine requires macOS 27.0+. Use --backend metal on macOS 26.0+."]
+                    userInfo: [NSLocalizedDescriptionKey: "The --backend coreai reference engine requires macOS 27.0+. Use --backend metal on macOS 26.2+."]
                 )
             }
         }

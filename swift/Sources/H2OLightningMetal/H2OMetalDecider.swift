@@ -128,6 +128,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
     }
 
     public let device: MTLDevice
+    public let profile: MetalDeviceProfile
     public let queue: MTLCommandQueue
     public let store: MetalWeightStore
     public let pipelines: MetalPipelineLibrary
@@ -147,16 +148,30 @@ public final class H2OMetalDecider: @unchecked Sendable {
     private let layers: [LayerOffsets]
     private let rmsEps: Float
 
-    public init(modelDir: URL, weightsURL: URL, initialMaxSeq: Int = 4096, boxCtx: Int = 4096) throws {
+    public init(
+        modelDir: URL,
+        weightsURL: URL,
+        initialMaxSeq: Int? = nil,
+        boxCtx: Int = 4096,
+        profile overrideProfile: MetalDeviceProfile? = nil,
+        naxMode: MetalDeviceProfile.NAXKernelMode = .auto
+    ) throws {
         guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else {
             throw NSError(domain: "H2OLightningMetal", code: 1, userInfo: [NSLocalizedDescriptionKey: "No Metal GPU device available"])
         }
+        let detectedProfile = try MetalDeviceProfile.detect(device: dev, naxMode: naxMode)
+        let activeProfile = overrideProfile ?? detectedProfile
         self.device = dev
+        self.profile = activeProfile
         self.queue = q
         self.store = try MetalWeightStore(url: weightsURL, device: dev)
         self.pipelines = try MetalPipelineLibrary(device: dev)
         self.visionEncoder = try MetalVisionEncoder(device: dev, queue: q, store: store, pipelines: pipelines)
-        self.arena = MetalScratchArena(device: dev, initialMaxSeq: initialMaxSeq, boxCtx: boxCtx)
+        self.arena = MetalScratchArena(
+            device: dev,
+            initialMaxSeq: initialMaxSeq ?? activeProfile.defaultInitialMaxSeq,
+            boxCtx: boxCtx
+        )
 
         let tokPath = modelDir.appendingPathComponent("tokenizer/tokenizer.json")
         let tokURL = FileManager.default.fileExists(atPath: tokPath.path)
@@ -224,9 +239,24 @@ public final class H2OMetalDecider: @unchecked Sendable {
     }
 
     /// Convenience initializer loading directly from a packaged `H2O-Lightning-4B-Metal-v2.0.3` release bundle directory.
-    public convenience init(bundleDir: URL, initialMaxSeq: Int = 4096, boxCtx: Int = 4096) throws {
-        let weightsURL = bundleDir.appendingPathComponent("h2o_lightning_4b_q4q8.h2ometal")
-        try self.init(modelDir: bundleDir, weightsURL: weightsURL, initialMaxSeq: initialMaxSeq, boxCtx: boxCtx)
+    public convenience init(
+        bundleDir: URL,
+        initialMaxSeq: Int? = nil,
+        boxCtx: Int = 4096,
+        profile: MetalDeviceProfile? = nil,
+        naxMode: MetalDeviceProfile.NAXKernelMode = .auto
+    ) throws {
+        let q4q8 = bundleDir.appendingPathComponent("h2o_lightning_4b_q4q8.h2ometal")
+        let compact = bundleDir.appendingPathComponent("h2o_lightning_4b_q4_compact.h2ometal")
+        let weightsURL = FileManager.default.fileExists(atPath: q4q8.path) ? q4q8 : compact
+        try self.init(
+            modelDir: bundleDir,
+            weightsURL: weightsURL,
+            initialMaxSeq: initialMaxSeq,
+            boxCtx: boxCtx,
+            profile: profile,
+            naxMode: naxMode
+        )
     }
 
     // MARK: - Vision Encoding (Reusable GPU Handle)
@@ -297,7 +327,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
         _ enc: MTLComputeCommandEncoder,
         A: MTLBuffer, aOff: Int = 0,
         gate: QuantWeight, up: QuantWeight,
-        out: MTLBuffer, M: Int, N: Int, K: Int
+        out: MTLBuffer, oOff: Int = 0,
+        M: Int, N: Int, K: Int
     ) {
         var qp = QmmParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), addResidual: 0)
         let wBuf = store.buffer
@@ -308,7 +339,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             enc.setBuffer(wBuf, offset: gate.sOff, index: 2)
             enc.setBuffer(wBuf, offset: up.qOff, index: 3)
             enc.setBuffer(wBuf, offset: up.sOff, index: 4)
-            enc.setBuffer(out, offset: 0, index: 5)
+            enc.setBuffer(out, offset: oOff, index: 5)
             enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: (N + 3) / 4, height: M, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -319,7 +350,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             enc.setBuffer(wBuf, offset: gate.sOff, index: 2)
             enc.setBuffer(wBuf, offset: up.qOff, index: 3)
             enc.setBuffer(wBuf, offset: up.sOff, index: 4)
-            enc.setBuffer(out, offset: 0, index: 5)
+            enc.setBuffer(out, offset: oOff, index: 5)
             enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: (M + 15) / 16, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -330,7 +361,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             enc.setBuffer(wBuf, offset: gate.sOff, index: 2)
             enc.setBuffer(wBuf, offset: up.qOff, index: 3)
             enc.setBuffer(wBuf, offset: up.sOff, index: 4)
-            enc.setBuffer(out, offset: 0, index: 5)
+            enc.setBuffer(out, offset: oOff, index: 5)
             enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: (M + 31) / 32, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -341,7 +372,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             enc.setBuffer(wBuf, offset: gate.sOff, index: 2)
             enc.setBuffer(wBuf, offset: up.qOff, index: 3)
             enc.setBuffer(wBuf, offset: up.sOff, index: 4)
-            enc.setBuffer(out, offset: 0, index: 5)
+            enc.setBuffer(out, offset: oOff, index: 5)
             enc.setBytes(&qp, length: MemoryLayout<QmmParams>.stride, index: 6)
             enc.dispatchThreadgroups(MTLSize(width: (N + 63) / 64, height: (M + 63) / 64, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -467,7 +498,9 @@ public final class H2OMetalDecider: @unchecked Sendable {
 
             if L.isGDN {
                 // Fused QKV+Z projection [S, 12288]
-                encodeLinear(enc, A: arena.normed, w: L.gdnQkvz!, resid: arena.qkvz, out: arena.qkvz,
+                encodeLinear(enc, A: arena.normed, w: L.gdnQkvz!,
+                             resid: arena.qkvz.buffer, rOff: arena.qkvz.offset,
+                             out: arena.qkvz.buffer, oOff: arena.qkvz.offset,
                              M: S, N: 12288, K: 2560)
 
                 // Fused A+B projection [S, 64] FP16 (narrow 16x16 MPP fills all 40 cores!)
@@ -477,7 +510,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
                     enc.setBuffer(arena.normed, offset: 0, index: 0)
                     enc.setBuffer(wBuf, offset: L.gdnAB, index: 1)
                     enc.setBuffer(arena.logitsFP32, offset: 0, index: 2)
-                    enc.setBuffer(arena.ab, offset: 0, index: 3)
+                    enc.setBuffer(arena.ab.buffer, offset: arena.ab.offset, index: 3)
                     enc.setBytes(&abP, length: MemoryLayout<QmmParams>.stride, index: 4)
                     enc.dispatchThreadgroups(MTLSize(width: 16, height: S, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -486,32 +519,32 @@ public final class H2OMetalDecider: @unchecked Sendable {
                     enc.setComputePipelineState(pipelines.gemmFP16NarrowMPP)
                     enc.setBuffer(arena.normed, offset: 0, index: 0)
                     enc.setBuffer(wBuf, offset: L.gdnAB, index: 1)
-                    enc.setBuffer(arena.ab, offset: 0, index: 2)
+                    enc.setBuffer(arena.ab.buffer, offset: arena.ab.offset, index: 2)
                     enc.setBytes(&abP, length: MemoryLayout<QmmParams>.stride, index: 3)
                     enc.dispatchThreadgroups(MTLSize(width: 4, height: (S + 15) / 16, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
                 }
 
                 let gdnCacheMode: UInt32 = (readOnlyGdnSession != nil) ? 2 : (useCache ? 1 : 0)
-                let convBuf = readOnlyGdnSession?.convStates ?? arena.convStates
-                let recBuf = readOnlyGdnSession?.recStates ?? arena.recStates
+                let convBuf = readOnlyGdnSession?.convStates ?? (useCache ? arena.convStates : arena.multiImgConcat)
+                let recBuf = readOnlyGdnSession?.recStates ?? (useCache ? arena.recStates : arena.multiImgConcat)
                 var gp = GdnParams(S: UInt32(S), useCache: gdnCacheMode)
-                let convOff = L.cacheIdx * arena.convLayerStride
-                let recOff = L.cacheIdx * arena.recLayerStride
+                let convOff = (gdnCacheMode != 0) ? (L.cacheIdx * arena.convLayerStride) : 0
+                let recOff = (gdnCacheMode != 0) ? (L.cacheIdx * arena.recLayerStride) : 0
 
                 // Causal depthwise conv1d + SiLU
                 enc.setComputePipelineState(pipelines.gdnConv1DSiLU)
-                enc.setBuffer(arena.qkvz, offset: 0, index: 0)
+                enc.setBuffer(arena.qkvz.buffer, offset: arena.qkvz.offset, index: 0)
                 enc.setBuffer(wBuf, offset: L.gdnConvW, index: 1)
                 enc.setBuffer(convBuf, offset: convOff, index: 2)
-                enc.setBuffer(arena.qkvAct, offset: 0, index: 3)
+                enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset, index: 3)
                 enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 4)
                 enc.dispatchThreads(MTLSize(width: 8192, height: S, depth: 1),
                                     threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                 if gdnCacheMode == 1 {
                     enc.setComputePipelineState(pipelines.gdnUpdateConvState)
-                    enc.setBuffer(arena.qkvz, offset: 0, index: 0)
+                    enc.setBuffer(arena.qkvz.buffer, offset: arena.qkvz.offset, index: 0)
                     enc.setBuffer(convBuf, offset: convOff, index: 1)
                     enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 2)
                     enc.dispatchThreads(MTLSize(width: 8192, height: 1, depth: 1),
@@ -520,12 +553,12 @@ public final class H2OMetalDecider: @unchecked Sendable {
 
                 // L2-norm Q (with 1/sqrt(128)) & K + compute g, beta
                 enc.setComputePipelineState(pipelines.gdnL2NormAndGates)
-                enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
-                enc.setBuffer(arena.ab, offset: 0, index: 1)
+                enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset, index: 0)
+                enc.setBuffer(arena.ab.buffer, offset: arena.ab.offset, index: 1)
                 enc.setBuffer(wBuf, offset: L.gdnNegExpA, index: 2)
                 enc.setBuffer(wBuf, offset: L.gdnDtBias, index: 3)
-                enc.setBuffer(arena.gdnG, offset: 0, index: 4)
-                enc.setBuffer(arena.gdnBeta, offset: 0, index: 5)
+                enc.setBuffer(arena.gdnG.buffer, offset: arena.gdnG.offset, index: 4)
+                enc.setBuffer(arena.gdnBeta.buffer, offset: arena.gdnBeta.offset, index: 5)
                 enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 6)
                 enc.dispatchThreadgroups(MTLSize(width: 33, height: S, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -533,60 +566,64 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 // Delta-rule recurrence: S=1 decode fast path vs Chunked WY C=64 prefill!
                 if S == 1 && gdnCacheMode == 1 {
                     enc.setComputePipelineState(pipelines.gdnStepDecode)
-                    enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
-                    enc.setBuffer(arena.gdnG, offset: 0, index: 1)
-                    enc.setBuffer(arena.gdnBeta, offset: 0, index: 2)
+                    enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset, index: 0)
+                    enc.setBuffer(arena.gdnG.buffer, offset: arena.gdnG.offset, index: 1)
+                    enc.setBuffer(arena.gdnBeta.buffer, offset: arena.gdnBeta.offset, index: 2)
                     enc.setBuffer(recBuf, offset: recOff, index: 3)
-                    enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 4)
+                    enc.setBuffer(arena.gdnCoreOut.buffer, offset: arena.gdnCoreOut.offset, index: 4)
                     enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 } else {
                     enc.setComputePipelineState(pipelines.gdnChunkWYPrepare)
-                    enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
-                    enc.setBuffer(arena.gdnG, offset: 0, index: 1)
-                    enc.setBuffer(arena.gdnBeta, offset: 0, index: 2)
-                    enc.setBuffer(arena.gdnGCum, offset: 0, index: 3)
-                    enc.setBuffer(arena.gdnW, offset: 0, index: 4)
-                    enc.setBuffer(arena.gdnU, offset: 0, index: 5)
-                    enc.setBuffer(arena.gdnQK, offset: 0, index: 6)
+                    enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset, index: 0)
+                    enc.setBuffer(arena.gdnG.buffer, offset: arena.gdnG.offset, index: 1)
+                    enc.setBuffer(arena.gdnBeta.buffer, offset: arena.gdnBeta.offset, index: 2)
+                    enc.setBuffer(arena.gdnGCum.buffer, offset: arena.gdnGCum.offset, index: 3)
+                    enc.setBuffer(arena.gdnW.buffer, offset: arena.gdnW.offset, index: 4)
+                    enc.setBuffer(arena.gdnU.buffer, offset: arena.gdnU.offset, index: 5)
+                    enc.setBuffer(arena.gdnQK.buffer, offset: arena.gdnQK.offset, index: 6)
                     enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
                     enc.dispatchThreadgroups(MTLSize(width: Int(gp.numChunks), height: 32, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                     enc.setComputePipelineState(pipelines.gdnChunkRecurrence)
-                    enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
-                    enc.setBuffer(arena.gdnGCum, offset: 0, index: 1)
-                    enc.setBuffer(arena.gdnW, offset: 0, index: 2)
-                    enc.setBuffer(arena.gdnU, offset: 0, index: 3)
-                    enc.setBuffer(arena.gdnQK, offset: 0, index: 4)
+                    enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset, index: 0)
+                    enc.setBuffer(arena.gdnGCum.buffer, offset: arena.gdnGCum.offset, index: 1)
+                    enc.setBuffer(arena.gdnW.buffer, offset: arena.gdnW.offset, index: 2)
+                    enc.setBuffer(arena.gdnU.buffer, offset: arena.gdnU.offset, index: 3)
+                    enc.setBuffer(arena.gdnQK.buffer, offset: arena.gdnQK.offset, index: 4)
                     enc.setBuffer(recBuf, offset: recOff, index: 5)
-                    enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 6)
+                    enc.setBuffer(arena.gdnCoreOut.buffer, offset: arena.gdnCoreOut.offset, index: 6)
                     enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
                     enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 }
 
-                // Fused Gated RMSNorm -> arena.attnOut [S, 4096] half
+                // Fused Gated RMSNorm -> arena.gdnAttnOut [S, 4096] half (aliases dead gdnW!)
                 enc.setComputePipelineState(pipelines.gdnGatedRMSNorm)
-                enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 0)
-                enc.setBuffer(arena.qkvz, offset: 0, index: 1)
+                enc.setBuffer(arena.gdnCoreOut.buffer, offset: arena.gdnCoreOut.offset, index: 0)
+                enc.setBuffer(arena.qkvz.buffer, offset: arena.qkvz.offset, index: 1)
                 enc.setBuffer(wBuf, offset: L.gdnNorm, index: 2)
-                enc.setBuffer(arena.attnOut, offset: 0, index: 3)
+                enc.setBuffer(arena.gdnAttnOut.buffer, offset: arena.gdnAttnOut.offset, index: 3)
                 enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: 32, height: S, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                 // GDN out_proj [S, 4096] -> blockDelta [S, 2560]
-                encodeLinear(enc, A: arena.attnOut, w: L.gdnOut!, resid: arena.blockDelta, out: arena.blockDelta,
+                encodeLinear(enc, A: arena.gdnAttnOut.buffer, aOff: arena.gdnAttnOut.offset,
+                             w: L.gdnOut!, resid: arena.blockDelta, out: arena.blockDelta,
                              M: S, N: 2560, K: 4096)
             } else {
                 // Full Attention (layers 3, 7, 11, 15, 19, 23, 27, 31)
-                encodeLinear(enc, A: arena.normed, w: L.attnQgkv!, resid: arena.qkvz, out: arena.qkvz,
+                encodeLinear(enc, A: arena.normed, w: L.attnQgkv!,
+                             resid: arena.attnQgkv.buffer, rOff: arena.attnQgkv.offset,
+                             out: arena.attnQgkv.buffer, oOff: arena.attnQgkv.offset,
                              M: S, N: 10240, K: 2560)
 
-                let kBuf = useCache ? arena.kCache : arena.attnKScratch
-                let vBuf = useCache ? arena.vCache : arena.attnVScratch
-                let kvOff = useCache ? (L.cacheIdx * arena.kLayerStride) : 0
+                let kBuf = useCache ? arena.kCache : arena.attnKScratch.buffer
+                let vBuf = useCache ? arena.vCache : arena.attnVScratch.buffer
+                let kOff = useCache ? (L.cacheIdx * arena.kLayerStride) : arena.attnKScratch.offset
+                let vOff = useCache ? (L.cacheIdx * arena.kLayerStride) : arena.attnVScratch.offset
                 let kvStride = useCache ? arena.boxCtx : S
 
                 var ap = AttnParams(
@@ -599,43 +636,44 @@ public final class H2OMetalDecider: @unchecked Sendable {
                     rmsEps: rmsEps
                 )
                 enc.setComputePipelineState(pipelines.attnQKNormMRoPEScatter)
-                enc.setBuffer(arena.qkvz, offset: 0, index: 0)
+                enc.setBuffer(arena.attnQgkv.buffer, offset: arena.attnQgkv.offset, index: 0)
                 enc.setBuffer(wBuf, offset: L.attnQNorm, index: 1)
                 enc.setBuffer(wBuf, offset: L.attnKNorm, index: 2)
                 enc.setBuffer(arena.ropeCos, offset: 0, index: 3)
                 enc.setBuffer(arena.ropeSin, offset: 0, index: 4)
-                enc.setBuffer(arena.attnQ, offset: 0, index: 5)
-                enc.setBuffer(arena.attnGate, offset: 0, index: 6)
-                enc.setBuffer(kBuf, offset: kvOff, index: 7)
-                enc.setBuffer(vBuf, offset: kvOff, index: 8)
+                enc.setBuffer(arena.attnQ.buffer, offset: arena.attnQ.offset, index: 5)
+                enc.setBuffer(arena.attnGate.buffer, offset: arena.attnGate.offset, index: 6)
+                enc.setBuffer(kBuf, offset: kOff, index: 7)
+                enc.setBuffer(vBuf, offset: vOff, index: 8)
                 enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 9)
                 enc.dispatchThreadgroups(MTLSize(width: 20, height: S, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                 if (S == 1 && useCache) || pruneLast {
                     enc.setComputePipelineState(pipelines.flashAttnDecodeGQA)
-                    enc.setBuffer(arena.attnQ, offset: 0, index: 0)
-                    enc.setBuffer(arena.attnGate, offset: 0, index: 1)
-                    enc.setBuffer(kBuf, offset: kvOff, index: 2)
-                    enc.setBuffer(vBuf, offset: kvOff, index: 3)
-                    enc.setBuffer(arena.attnOut, offset: 0, index: 4)
+                    enc.setBuffer(arena.attnQ.buffer, offset: arena.attnQ.offset, index: 0)
+                    enc.setBuffer(arena.attnGate.buffer, offset: arena.attnGate.offset, index: 1)
+                    enc.setBuffer(kBuf, offset: kOff, index: 2)
+                    enc.setBuffer(vBuf, offset: vOff, index: 3)
+                    enc.setBuffer(arena.attnOut.buffer, offset: arena.attnOut.offset, index: 4)
                     enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
                     enc.dispatchThreadgroups(MTLSize(width: 16, height: 1, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 } else {
                     enc.setComputePipelineState(pipelines.flashAttn2Backbone)
-                    enc.setBuffer(arena.attnQ, offset: 0, index: 0)
-                    enc.setBuffer(arena.attnGate, offset: 0, index: 1)
-                    enc.setBuffer(kBuf, offset: kvOff, index: 2)
-                    enc.setBuffer(vBuf, offset: kvOff, index: 3)
-                    enc.setBuffer(arena.attnOut, offset: 0, index: 4)
+                    enc.setBuffer(arena.attnQ.buffer, offset: arena.attnQ.offset, index: 0)
+                    enc.setBuffer(arena.attnGate.buffer, offset: arena.attnGate.offset, index: 1)
+                    enc.setBuffer(kBuf, offset: kOff, index: 2)
+                    enc.setBuffer(vBuf, offset: vOff, index: 3)
+                    enc.setBuffer(arena.attnOut.buffer, offset: arena.attnOut.offset, index: 4)
                     enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
                     enc.dispatchThreadgroups(MTLSize(width: (S + 31) / 32, height: 16, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 }
 
                 // o_proj [postM, 4096] -> blockDelta [postM, 2560]
-                encodeLinear(enc, A: arena.attnOut, w: L.attnO!, resid: arena.blockDelta, out: arena.blockDelta,
+                encodeLinear(enc, A: arena.attnOut.buffer, aOff: arena.attnOut.offset,
+                             w: L.attnO!, resid: arena.blockDelta, out: arena.blockDelta,
                              M: postM, N: 2560, K: 4096)
             }
 
@@ -653,9 +691,11 @@ public final class H2OMetalDecider: @unchecked Sendable {
             )
 
             // Fused SwiGLU MLP: gate + up + silu(gate)*up -> arena.mlpMid [postM, 9216] -> down -> arena.mlpOut [postM, 2560]
-            encodeSwiGLU(enc, A: arena.normed, gate: L.mlpGate, up: L.mlpUp, out: arena.mlpMid,
+            encodeSwiGLU(enc, A: arena.normed, gate: L.mlpGate, up: L.mlpUp,
+                         out: arena.mlpMid.buffer, oOff: arena.mlpMid.offset,
                          M: postM, N: 9216, K: 2560)
-            encodeLinear(enc, A: arena.mlpMid, w: L.mlpDown, resid: arena.mlpOut, out: arena.mlpOut,
+            encodeLinear(enc, A: arena.mlpMid.buffer, aOff: arena.mlpMid.offset,
+                         w: L.mlpDown, resid: arena.mlpOut, out: arena.mlpOut,
                          M: postM, N: 2560, K: 9216)
         }
 
@@ -679,7 +719,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             enc.setBuffer(arena.normed, offset: 0, index: 0)
             enc.setBuffer(wBuf, offset: readoutHeadOff, index: 1)
             enc.setBuffer(arena.logitsFP32, offset: 0, index: 2)
-            enc.setBuffer(arena.ab, offset: 0, index: 3)
+            enc.setBuffer(arena.workspace, offset: 0, index: 3)
             enc.setBytes(&headP, length: MemoryLayout<QmmParams>.stride, index: 4)
             enc.dispatchThreadgroups(MTLSize(width: (readoutPaddedSize + 3) / 4, height: 1, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -1130,8 +1170,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
                             threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
         let gdnCacheMode: UInt32 = (prefixSession != nil) ? 2 : 0
-        let convBuf = prefixSession?.convStates ?? arena.convStates
-        let recBuf = prefixSession?.recStates ?? arena.recStates
+        let convBuf = prefixSession?.convStates ?? arena.multiImgConcat
+        let recBuf = prefixSession?.recStates ?? arena.multiImgConcat
         let prefixLen = prefixSession?.prefixLen ?? 0
 
         // 2. 32 Hybrid Layers: ALL linear projections run as ONE packed [T, H] GEMM at peak ~13.3 TFLOPS!
@@ -1164,30 +1204,32 @@ public final class H2OMetalDecider: @unchecked Sendable {
             let postM = isLastLayer ? B : T
 
             if L.isGDN {
-                encodeLinear(enc, A: arena.normed, w: L.gdnQkvz!, resid: arena.qkvz, out: arena.qkvz,
+                encodeLinear(enc, A: arena.normed, w: L.gdnQkvz!,
+                             resid: arena.qkvz.buffer, rOff: arena.qkvz.offset,
+                             out: arena.qkvz.buffer, oOff: arena.qkvz.offset,
                              M: T, N: 12288, K: 2560)
 
                 var abP = QmmParams(M: UInt32(T), N: 64, K: 2560, addResidual: 0)
                 enc.setComputePipelineState(pipelines.gemmFP16NarrowMPP)
                 enc.setBuffer(arena.normed, offset: 0, index: 0)
                 enc.setBuffer(wBuf, offset: L.gdnAB, index: 1)
-                enc.setBuffer(arena.ab, offset: 0, index: 2)
+                enc.setBuffer(arena.ab.buffer, offset: arena.ab.offset, index: 2)
                 enc.setBytes(&abP, length: MemoryLayout<QmmParams>.stride, index: 3)
                 enc.dispatchThreadgroups(MTLSize(width: 4, height: (T + 15) / 16, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 32, height: 1, depth: 1))
 
-                let convOff = L.cacheIdx * arena.convLayerStride
-                let recOff = L.cacheIdx * arena.recLayerStride
+                let convOff = (gdnCacheMode != 0) ? (L.cacheIdx * arena.convLayerStride) : 0
+                let recOff = (gdnCacheMode != 0) ? (L.cacheIdx * arena.recLayerStride) : 0
 
                 // Isolated per-sequence causal conv1d
                 for b in 0..<B {
                     let sb = seqs[b].count
                     var gp = GdnParams(S: UInt32(sb), useCache: gdnCacheMode)
                     enc.setComputePipelineState(pipelines.gdnConv1DSiLU)
-                    enc.setBuffer(arena.qkvz, offset: offs[b] * 12288 * 2, index: 0)
+                    enc.setBuffer(arena.qkvz.buffer, offset: arena.qkvz.offset + offs[b] * 12288 * 2, index: 0)
                     enc.setBuffer(wBuf, offset: L.gdnConvW, index: 1)
                     enc.setBuffer(convBuf, offset: convOff, index: 2)
-                    enc.setBuffer(arena.qkvAct, offset: offs[b] * 8192 * 4, index: 3)
+                    enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset + offs[b] * 8192 * 4, index: 3)
                     enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 4)
                     enc.dispatchThreads(MTLSize(width: 8192, height: sb, depth: 1),
                                         threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -1196,68 +1238,72 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 // Pointwise L2-norm + gates across ALL T tokens in one dispatch!
                 var gpAll = GdnParams(S: UInt32(T), useCache: gdnCacheMode)
                 enc.setComputePipelineState(pipelines.gdnL2NormAndGates)
-                enc.setBuffer(arena.qkvAct, offset: 0, index: 0)
-                enc.setBuffer(arena.ab, offset: 0, index: 1)
+                enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset, index: 0)
+                enc.setBuffer(arena.ab.buffer, offset: arena.ab.offset, index: 1)
                 enc.setBuffer(wBuf, offset: L.gdnNegExpA, index: 2)
                 enc.setBuffer(wBuf, offset: L.gdnDtBias, index: 3)
-                enc.setBuffer(arena.gdnG, offset: 0, index: 4)
-                enc.setBuffer(arena.gdnBeta, offset: 0, index: 5)
+                enc.setBuffer(arena.gdnG.buffer, offset: arena.gdnG.offset, index: 4)
+                enc.setBuffer(arena.gdnBeta.buffer, offset: arena.gdnBeta.offset, index: 5)
                 enc.setBytes(&gpAll, length: MemoryLayout<GdnParams>.stride, index: 6)
                 enc.dispatchThreadgroups(MTLSize(width: 33, height: T, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-                // Isolated per-sequence Chunked WY + Recurrence (reusing gdnQK @ 0!)
+                // Isolated per-sequence Chunked WY + Recurrence (reusing gdnQK @ offset!)
                 for b in 0..<B {
                     let sb = seqs[b].count
                     let ob = offs[b]
                     var gp = GdnParams(S: UInt32(sb), useCache: gdnCacheMode)
 
                     enc.setComputePipelineState(pipelines.gdnChunkWYPrepare)
-                    enc.setBuffer(arena.qkvAct, offset: ob * 8192 * 4, index: 0)
-                    enc.setBuffer(arena.gdnG, offset: ob * 32 * 4, index: 1)
-                    enc.setBuffer(arena.gdnBeta, offset: ob * 32 * 4, index: 2)
-                    enc.setBuffer(arena.gdnGCum, offset: ob * 32 * 4, index: 3)
-                    enc.setBuffer(arena.gdnW, offset: ob * 4096 * 4, index: 4)
-                    enc.setBuffer(arena.gdnU, offset: ob * 4096 * 4, index: 5)
-                    enc.setBuffer(arena.gdnQK, offset: 0, index: 6)
+                    enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset + ob * 8192 * 4, index: 0)
+                    enc.setBuffer(arena.gdnG.buffer, offset: arena.gdnG.offset + ob * 32 * 4, index: 1)
+                    enc.setBuffer(arena.gdnBeta.buffer, offset: arena.gdnBeta.offset + ob * 32 * 4, index: 2)
+                    enc.setBuffer(arena.gdnGCum.buffer, offset: arena.gdnGCum.offset + ob * 32 * 4, index: 3)
+                    enc.setBuffer(arena.gdnW.buffer, offset: arena.gdnW.offset + ob * 4096 * 4, index: 4)
+                    enc.setBuffer(arena.gdnU.buffer, offset: arena.gdnU.offset + ob * 4096 * 4, index: 5)
+                    enc.setBuffer(arena.gdnQK.buffer, offset: arena.gdnQK.offset, index: 6)
                     enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
                     enc.dispatchThreadgroups(MTLSize(width: Int(gp.numChunks), height: 32, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
                     enc.setComputePipelineState(pipelines.gdnChunkRecurrence)
-                    enc.setBuffer(arena.qkvAct, offset: ob * 8192 * 4, index: 0)
-                    enc.setBuffer(arena.gdnGCum, offset: ob * 32 * 4, index: 1)
-                    enc.setBuffer(arena.gdnW, offset: ob * 4096 * 4, index: 2)
-                    enc.setBuffer(arena.gdnU, offset: ob * 4096 * 4, index: 3)
-                    enc.setBuffer(arena.gdnQK, offset: 0, index: 4)
+                    enc.setBuffer(arena.qkvAct.buffer, offset: arena.qkvAct.offset + ob * 8192 * 4, index: 0)
+                    enc.setBuffer(arena.gdnGCum.buffer, offset: arena.gdnGCum.offset + ob * 32 * 4, index: 1)
+                    enc.setBuffer(arena.gdnW.buffer, offset: arena.gdnW.offset + ob * 4096 * 4, index: 2)
+                    enc.setBuffer(arena.gdnU.buffer, offset: arena.gdnU.offset + ob * 4096 * 4, index: 3)
+                    enc.setBuffer(arena.gdnQK.buffer, offset: arena.gdnQK.offset, index: 4)
                     enc.setBuffer(recBuf, offset: recOff, index: 5)
-                    enc.setBuffer(arena.gdnCoreOut, offset: ob * 4096 * 4, index: 6)
+                    enc.setBuffer(arena.gdnCoreOut.buffer, offset: arena.gdnCoreOut.offset + ob * 4096 * 4, index: 6)
                     enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
                     enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                 }
 
-                // Pointwise gated RMSNorm across ALL T tokens!
+                // Pointwise gated RMSNorm across ALL T tokens! (writes into gdnAttnOut aliasing dead gdnW!)
                 enc.setComputePipelineState(pipelines.gdnGatedRMSNorm)
-                enc.setBuffer(arena.gdnCoreOut, offset: 0, index: 0)
-                enc.setBuffer(arena.qkvz, offset: 0, index: 1)
+                enc.setBuffer(arena.gdnCoreOut.buffer, offset: arena.gdnCoreOut.offset, index: 0)
+                enc.setBuffer(arena.qkvz.buffer, offset: arena.qkvz.offset, index: 1)
                 enc.setBuffer(wBuf, offset: L.gdnNorm, index: 2)
-                enc.setBuffer(arena.attnOut, offset: 0, index: 3)
+                enc.setBuffer(arena.gdnAttnOut.buffer, offset: arena.gdnAttnOut.offset, index: 3)
                 enc.setBytes(&gpAll, length: MemoryLayout<GdnParams>.stride, index: 4)
                 enc.dispatchThreadgroups(MTLSize(width: 32, height: T, depth: 1),
                                          threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-                encodeLinear(enc, A: arena.attnOut, w: L.gdnOut!, resid: arena.blockDelta, out: arena.blockDelta,
+                encodeLinear(enc, A: arena.gdnAttnOut.buffer, aOff: arena.gdnAttnOut.offset,
+                             w: L.gdnOut!, resid: arena.blockDelta, out: arena.blockDelta,
                              M: T, N: 2560, K: 4096)
             } else {
                 // Full Attention (layers 3, 7, 11, 15, 19, 23, 27, 31)
-                encodeLinear(enc, A: arena.normed, w: L.attnQgkv!, resid: arena.qkvz, out: arena.qkvz,
+                encodeLinear(enc, A: arena.normed, w: L.attnQgkv!,
+                             resid: arena.attnQgkv.buffer, rOff: arena.attnQgkv.offset,
+                             out: arena.attnQgkv.buffer, oOff: arena.attnQgkv.offset,
                              M: T, N: 10240, K: 2560)
 
                 let useKVCache = (prefixSession != nil)
-                let kBuf = useKVCache ? arena.kCache : arena.attnKScratch
-                let vBuf = useKVCache ? arena.vCache : arena.attnVScratch
-                let kvOff = useKVCache ? (L.cacheIdx * arena.kLayerStride) : 0
+                let kBuf = useKVCache ? arena.kCache : arena.attnKScratch.buffer
+                let vBuf = useKVCache ? arena.vCache : arena.attnVScratch.buffer
+                let kOff = useKVCache ? (L.cacheIdx * arena.kLayerStride) : arena.attnKScratch.offset
+                let vOff = useKVCache ? (L.cacheIdx * arena.kLayerStride) : arena.attnVScratch.offset
 
                 for b in 0..<B {
                     let sb = seqs[b].count
@@ -1272,15 +1318,15 @@ public final class H2OMetalDecider: @unchecked Sendable {
                         rmsEps: rmsEps
                     )
                     enc.setComputePipelineState(pipelines.attnQKNormMRoPEScatter)
-                    enc.setBuffer(arena.qkvz, offset: ob * 10240 * 2, index: 0)
+                    enc.setBuffer(arena.attnQgkv.buffer, offset: arena.attnQgkv.offset + ob * 10240 * 2, index: 0)
                     enc.setBuffer(wBuf, offset: L.attnQNorm, index: 1)
                     enc.setBuffer(wBuf, offset: L.attnKNorm, index: 2)
                     enc.setBuffer(arena.ropeCos, offset: ob * 64 * 2, index: 3)
                     enc.setBuffer(arena.ropeSin, offset: ob * 64 * 2, index: 4)
-                    enc.setBuffer(arena.attnQ, offset: 0, index: 5)
-                    enc.setBuffer(arena.attnGate, offset: 0, index: 6)
-                    enc.setBuffer(kBuf, offset: kvOff, index: 7)
-                    enc.setBuffer(vBuf, offset: kvOff, index: 8)
+                    enc.setBuffer(arena.attnQ.buffer, offset: arena.attnQ.offset, index: 5)
+                    enc.setBuffer(arena.attnGate.buffer, offset: arena.attnGate.offset, index: 6)
+                    enc.setBuffer(kBuf, offset: kOff, index: 7)
+                    enc.setBuffer(vBuf, offset: vOff, index: 8)
                     enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 9)
                     enc.dispatchThreadgroups(MTLSize(width: 20, height: sb, depth: 1),
                                              threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
@@ -1288,28 +1334,29 @@ public final class H2OMetalDecider: @unchecked Sendable {
                     if isLastLayer {
                         // Layer-31 batch pruning: emit ONLY each sequence's final token into attnOut[b]!
                         enc.setComputePipelineState(pipelines.flashAttnDecodeGQA)
-                        enc.setBuffer(arena.attnQ, offset: 0, index: 0)
-                        enc.setBuffer(arena.attnGate, offset: 0, index: 1)
-                        enc.setBuffer(kBuf, offset: kvOff, index: 2)
-                        enc.setBuffer(vBuf, offset: kvOff, index: 3)
-                        enc.setBuffer(arena.attnOut, offset: b * 4096 * 2, index: 4)
+                        enc.setBuffer(arena.attnQ.buffer, offset: arena.attnQ.offset, index: 0)
+                        enc.setBuffer(arena.attnGate.buffer, offset: arena.attnGate.offset, index: 1)
+                        enc.setBuffer(kBuf, offset: kOff, index: 2)
+                        enc.setBuffer(vBuf, offset: vOff, index: 3)
+                        enc.setBuffer(arena.attnOut.buffer, offset: arena.attnOut.offset + b * 4096 * 2, index: 4)
                         enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
                         enc.dispatchThreadgroups(MTLSize(width: 16, height: 1, depth: 1),
                                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                     } else {
                         enc.setComputePipelineState(pipelines.flashAttn2Backbone)
-                        enc.setBuffer(arena.attnQ, offset: 0, index: 0)
-                        enc.setBuffer(arena.attnGate, offset: 0, index: 1)
-                        enc.setBuffer(kBuf, offset: kvOff, index: 2)
-                        enc.setBuffer(vBuf, offset: kvOff, index: 3)
-                        enc.setBuffer(arena.attnOut, offset: ob * 4096 * 2, index: 4)
+                        enc.setBuffer(arena.attnQ.buffer, offset: arena.attnQ.offset, index: 0)
+                        enc.setBuffer(arena.attnGate.buffer, offset: arena.attnGate.offset, index: 1)
+                        enc.setBuffer(kBuf, offset: kOff, index: 2)
+                        enc.setBuffer(vBuf, offset: vOff, index: 3)
+                        enc.setBuffer(arena.attnOut.buffer, offset: arena.attnOut.offset + ob * 4096 * 2, index: 4)
                         enc.setBytes(&ap, length: MemoryLayout<AttnParams>.stride, index: 5)
                         enc.dispatchThreadgroups(MTLSize(width: (sb + 31) / 32, height: 16, depth: 1),
                                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
                     }
                 }
 
-                encodeLinear(enc, A: arena.attnOut, w: L.attnO!, resid: arena.blockDelta, out: arena.blockDelta,
+                encodeLinear(enc, A: arena.attnOut.buffer, aOff: arena.attnOut.offset,
+                             w: L.attnO!, resid: arena.blockDelta, out: arena.blockDelta,
                              M: postM, N: 2560, K: 4096)
             }
 
@@ -1335,9 +1382,11 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 )
             }
 
-            encodeSwiGLU(enc, A: arena.normed, gate: L.mlpGate, up: L.mlpUp, out: arena.mlpMid,
+            encodeSwiGLU(enc, A: arena.normed, gate: L.mlpGate, up: L.mlpUp,
+                         out: arena.mlpMid.buffer, oOff: arena.mlpMid.offset,
                          M: postM, N: 9216, K: 2560)
-            encodeLinear(enc, A: arena.mlpMid, w: L.mlpDown, resid: arena.mlpOut, out: arena.mlpOut,
+            encodeLinear(enc, A: arena.mlpMid.buffer, aOff: arena.mlpMid.offset,
+                         w: L.mlpDown, resid: arena.mlpOut, out: arena.mlpOut,
                          M: postM, N: 2560, K: 9216)
         }
 
@@ -1358,7 +1407,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
         enc.setBuffer(arena.normed, offset: 0, index: 0)
         enc.setBuffer(wBuf, offset: readoutHeadOff, index: 1)
         enc.setBuffer(arena.logitsFP32, offset: 0, index: 2)
-        enc.setBuffer(arena.ab, offset: 0, index: 3)
+        enc.setBuffer(arena.workspace, offset: 0, index: 3)
         enc.setBytes(&headP, length: MemoryLayout<QmmParams>.stride, index: 4)
         enc.dispatchThreadgroups(MTLSize(width: (readoutPaddedSize + 3) / 4, height: B, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))

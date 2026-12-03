@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
     name: "H2OLightningCoreAI",
     platforms: [
-        .macOS("26.0"),
+        .macOS("26.2"),
     ],
     products: [
         .library(

@@ -13,9 +13,10 @@ public struct EncodedImageBuffer: @unchecked Sendable {
 }
 
 /// Bare-metal 24-block Qwen3.5 Vision Encoder running entirely inside a single `MTLCommandBuffer`:
+///   - Lazily allocates scratch buffers sized to the largest bucket actually encoded (`0 MiB` for text-only!)
 ///   - GPU bit-exact Pillow 22-bit BICUBIC resize + merge-block packing
 ///   - FP16 -> FP32 `mpp::tensor_ops::matmul2d` GEMMs + FP32 residuals & LayerNorm (zero block-23 FP16 overflow!)
-///   - Hardware `simdgroup_matrix` 8x8 FlashAttention-2 (zero [16, N, N] DRAM materialization)
+///   - Metal 4 MPP FlashAttention-2 (8 KB shared memory, zero `[16, N, N]` DRAM materialization)
 public final class MetalVisionEncoder: @unchecked Sendable {
     public struct LayerWeights {
         public let norm1W: Int
@@ -57,32 +58,41 @@ public final class MetalVisionEncoder: @unchecked Sendable {
     private let mergerFc2B: Int
     private let bucketTables: [String: BucketTables]
 
-    // Preallocated scratch buffers (sized for max N = 3680 patches = l1280x736 / p736x1280)
-    private let maxN = 3680
-    private var rgbBuf: MTLBuffer
-    private var horizBuf: MTLBuffer
-    private let patchesBuf: MTLBuffer
-    private let xFP32: MTLBuffer
-    private let normedFP16: MTLBuffer
-    private let qkvFP32: MTLBuffer
-    private let qHead: MTLBuffer
-    private let kHead: MTLBuffer
-    private let vHead: MTLBuffer
-    private let attnOutFP16: MTLBuffer
-    private let mlpFP32: MTLBuffer
-    private let mlpFP16: MTLBuffer
+    // Lazily allocated, bucket-sized scratch buffers (0 B until first image encode!)
+    private var allocN: Int = 0
+    private var rgbBuf: MTLBuffer?
+    private var horizBuf: MTLBuffer?
+    private var patchesBuf: MTLBuffer?
+    private var xFP32: MTLBuffer?
+    private var normedFP16: MTLBuffer?
+    private var qkvBuf: MTLBuffer?
+    private var qHead: MTLBuffer?
+    private var kHead: MTLBuffer?
+    private var vHead: MTLBuffer?
+    private var attnOutFP16: MTLBuffer?
+    private var mlpFP16: MTLBuffer?
 
-    // Tiny reusable BICUBIC coeff staging buffers
-    private var hXminBuf: MTLBuffer
-    private var hCntBuf: MTLBuffer
-    private var hCoeffBuf: MTLBuffer
-    private var vXminBuf: MTLBuffer
-    private var vCntBuf: MTLBuffer
-    private var vCoeffBuf: MTLBuffer
+    // Tiny reusable BICUBIC coeff staging buffers (also lazy)
+    private var hXminBuf: MTLBuffer?
+    private var hCntBuf: MTLBuffer?
+    private var hCoeffBuf: MTLBuffer?
+    private var vXminBuf: MTLBuffer?
+    private var vCntBuf: MTLBuffer?
+    private var vCoeffBuf: MTLBuffer?
     private var cachedHKey: (Int, Int) = (-1, -1)
     private var cachedVKey: (Int, Int) = (-1, -1)
     private var cachedHKsize: Int = 0
     private var cachedVKsize: Int = 0
+
+    /// Total GPU scratch bytes currently allocated by the vision encoder (`0` before first `encode`).
+    public var allocatedScratchBytes: Int {
+        let bufs: [MTLBuffer?] = [
+            rgbBuf, horizBuf, patchesBuf, xFP32, normedFP16, qkvBuf,
+            qHead, kHead, vHead, attnOutFP16, mlpFP16,
+            hXminBuf, hCntBuf, hCoeffBuf, vXminBuf, vCntBuf, vCoeffBuf
+        ]
+        return bufs.compactMap { $0?.length }.reduce(0, +)
+    }
 
     public init(device: MTLDevice, queue: MTLCommandQueue, store: MetalWeightStore, pipelines: MetalPipelineLibrary) throws {
         self.device = device
@@ -130,30 +140,23 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             )
         }
         self.bucketTables = bMap
+    }
 
-        func alloc(_ bytes: Int, privateOnly: Bool = true) -> MTLBuffer {
-            device.makeBuffer(length: max(bytes, 256), options: privateOnly ? .storageModePrivate : .storageModeShared)!
+    private func ensurePatchScratch(_ N: Int) {
+        guard N > allocN else { return }
+        self.allocN = N
+        func priv(_ bytes: Int) -> MTLBuffer {
+            device.makeBuffer(length: max(bytes, 256), options: .storageModePrivate)!
         }
-
-        self.rgbBuf = alloc(2560 * 1600 * 3, privateOnly: false)
-        self.horizBuf = alloc(2560 * 1280 * 3, privateOnly: true)
-        self.patchesBuf = alloc(maxN * 1536 * 2, privateOnly: true)
-        self.xFP32 = alloc(maxN * 1024 * 4, privateOnly: true)
-        self.normedFP16 = alloc(maxN * 1024 * 2, privateOnly: true)
-        self.qkvFP32 = alloc(maxN * 3072 * 4, privateOnly: true)
-        self.qHead = alloc(16 * maxN * 64 * 2, privateOnly: true)
-        self.kHead = alloc(16 * maxN * 64 * 2, privateOnly: true)
-        self.vHead = alloc(16 * maxN * 64 * 2, privateOnly: true)
-        self.attnOutFP16 = alloc(maxN * 1024 * 2, privateOnly: true)
-        self.mlpFP32 = alloc(maxN * 4096 * 4, privateOnly: true)
-        self.mlpFP16 = alloc(maxN * 4096 * 2, privateOnly: true)
-
-        self.hXminBuf = alloc(2048 * 4, privateOnly: false)
-        self.hCntBuf = alloc(2048 * 4, privateOnly: false)
-        self.hCoeffBuf = alloc(2048 * 64 * 4, privateOnly: false)
-        self.vXminBuf = alloc(2048 * 4, privateOnly: false)
-        self.vCntBuf = alloc(2048 * 4, privateOnly: false)
-        self.vCoeffBuf = alloc(2048 * 64 * 4, privateOnly: false)
+        self.patchesBuf = priv(N * 1536 * 2)
+        self.xFP32 = priv(N * 1024 * 4)
+        self.normedFP16 = priv(N * 1024 * 2)
+        self.qkvBuf = priv(N * 3072 * 4)
+        self.qHead = priv(16 * N * 64 * 2)
+        self.kHead = priv(16 * N * 64 * 2)
+        self.vHead = priv(16 * N * 64 * 2)
+        self.attnOutFP16 = priv(N * 1024 * 2)
+        self.mlpFP16 = priv(N * 4096 * 2)
     }
 
     private func ensureCoeffTables(inW: Int, inH: Int, outW: Int, outH: Int) {
@@ -161,16 +164,16 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             let tab = ImagePreprocess.precomputeCoeffs(inSize: inW, outSize: outW)
             let xmins = tab.xmins.map { Int32($0) }
             let cnts = tab.counts.map { Int32($0) }
-            if hCoeffBuf.length < tab.coeffs.count * 4 {
-                hCoeffBuf = device.makeBuffer(length: tab.coeffs.count * 4, options: .storageModeShared)!
+            if hCoeffBuf == nil || hCoeffBuf!.length < tab.coeffs.count * 4 {
+                hCoeffBuf = device.makeBuffer(length: max(tab.coeffs.count * 4, 256), options: .storageModeShared)!
             }
-            if hXminBuf.length < outW * 4 {
-                hXminBuf = device.makeBuffer(length: outW * 4, options: .storageModeShared)!
-                hCntBuf = device.makeBuffer(length: outW * 4, options: .storageModeShared)!
+            if hXminBuf == nil || hXminBuf!.length < outW * 4 {
+                hXminBuf = device.makeBuffer(length: max(outW * 4, 256), options: .storageModeShared)!
+                hCntBuf = device.makeBuffer(length: max(outW * 4, 256), options: .storageModeShared)!
             }
-            memcpy(hXminBuf.contents(), xmins, outW * 4)
-            memcpy(hCntBuf.contents(), cnts, outW * 4)
-            memcpy(hCoeffBuf.contents(), tab.coeffs, tab.coeffs.count * 4)
+            memcpy(hXminBuf!.contents(), xmins, outW * 4)
+            memcpy(hCntBuf!.contents(), cnts, outW * 4)
+            memcpy(hCoeffBuf!.contents(), tab.coeffs, tab.coeffs.count * 4)
             cachedHKey = (inW, outW)
             cachedHKsize = tab.ksize
         }
@@ -178,16 +181,16 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             let tab = ImagePreprocess.precomputeCoeffs(inSize: inH, outSize: outH)
             let xmins = tab.xmins.map { Int32($0) }
             let cnts = tab.counts.map { Int32($0) }
-            if vCoeffBuf.length < tab.coeffs.count * 4 {
-                vCoeffBuf = device.makeBuffer(length: tab.coeffs.count * 4, options: .storageModeShared)!
+            if vCoeffBuf == nil || vCoeffBuf!.length < tab.coeffs.count * 4 {
+                vCoeffBuf = device.makeBuffer(length: max(tab.coeffs.count * 4, 256), options: .storageModeShared)!
             }
-            if vXminBuf.length < outH * 4 {
-                vXminBuf = device.makeBuffer(length: outH * 4, options: .storageModeShared)!
-                vCntBuf = device.makeBuffer(length: outH * 4, options: .storageModeShared)!
+            if vXminBuf == nil || vXminBuf!.length < outH * 4 {
+                vXminBuf = device.makeBuffer(length: max(outH * 4, 256), options: .storageModeShared)!
+                vCntBuf = device.makeBuffer(length: max(outH * 4, 256), options: .storageModeShared)!
             }
-            memcpy(vXminBuf.contents(), xmins, outH * 4)
-            memcpy(vCntBuf.contents(), cnts, outH * 4)
-            memcpy(vCoeffBuf.contents(), tab.coeffs, tab.coeffs.count * 4)
+            memcpy(vXminBuf!.contents(), xmins, outH * 4)
+            memcpy(vCntBuf!.contents(), cnts, outH * 4)
+            memcpy(vCoeffBuf!.contents(), tab.coeffs, tab.coeffs.count * 4)
             cachedVKey = (inH, outH)
             cachedVKsize = tab.ksize
         }
@@ -206,18 +209,30 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         let tables = bucketTables[bucket.name]!
         let wBuf = store.buffer
 
-        // Stage RGB bytes into shared buffer
-        if rgbBuf.length < rgb.count {
-            rgbBuf = device.makeBuffer(length: rgb.count, options: .storageModeShared)!
+        ensurePatchScratch(N)
+
+        // Stage RGB bytes into lazily sized shared buffer
+        if rgbBuf == nil || rgbBuf!.length < rgb.count {
+            rgbBuf = device.makeBuffer(length: max(rgb.count, 256), options: .storageModeShared)!
         }
         _ = rgb.withUnsafeBytes { raw in
-            memcpy(rgbBuf.contents(), raw.baseAddress!, raw.count)
+            memcpy(rgbBuf!.contents(), raw.baseAddress!, raw.count)
         }
         let horizNeed = inH * bucket.width * 3
-        if horizBuf.length < horizNeed {
-            horizBuf = device.makeBuffer(length: horizNeed, options: .storageModePrivate)!
+        if horizBuf == nil || horizBuf!.length < horizNeed {
+            horizBuf = device.makeBuffer(length: max(horizNeed, 256), options: .storageModePrivate)!
         }
         ensureCoeffTables(inW: inW, inH: inH, outW: bucket.width, outH: bucket.height)
+
+        let patchesBuf = self.patchesBuf!
+        let xFP32 = self.xFP32!
+        let normedFP16 = self.normedFP16!
+        let qkvBuf = self.qkvBuf!
+        let qHead = self.qHead!
+        let kHead = self.kHead!
+        let vHead = self.vHead!
+        let attnOutFP16 = self.attnOutFP16!
+        let mlpFP16 = self.mlpFP16!
 
         // Output buffer (shared so tests/callers can inspect if needed, zero-copy for backbone GPU scatter!)
         let outBuf = device.makeBuffer(length: T * 2560 * 2, options: .storageModeShared)!
@@ -231,11 +246,11 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             ksize: UInt32(cachedHKsize), patchW: UInt32(bucket.patchW), patchH: UInt32(bucket.patchH)
         )
         enc.setComputePipelineState(pso.bicubicHorizPillow)
-        enc.setBuffer(rgbBuf, offset: 0, index: 0)
-        enc.setBuffer(hXminBuf, offset: 0, index: 1)
-        enc.setBuffer(hCntBuf, offset: 0, index: 2)
-        enc.setBuffer(hCoeffBuf, offset: 0, index: 3)
-        enc.setBuffer(horizBuf, offset: 0, index: 4)
+        enc.setBuffer(rgbBuf!, offset: 0, index: 0)
+        enc.setBuffer(hXminBuf!, offset: 0, index: 1)
+        enc.setBuffer(hCntBuf!, offset: 0, index: 2)
+        enc.setBuffer(hCoeffBuf!, offset: 0, index: 3)
+        enc.setBuffer(horizBuf!, offset: 0, index: 4)
         enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.stride, index: 5)
         enc.dispatchThreads(MTLSize(width: bucket.width, height: inH, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
@@ -245,16 +260,16 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             ksize: UInt32(cachedVKsize), patchW: UInt32(bucket.patchW), patchH: UInt32(bucket.patchH)
         )
         enc.setComputePipelineState(pso.bicubicVertPackPillow)
-        enc.setBuffer(horizBuf, offset: 0, index: 0)
-        enc.setBuffer(vXminBuf, offset: 0, index: 1)
-        enc.setBuffer(vCntBuf, offset: 0, index: 2)
-        enc.setBuffer(vCoeffBuf, offset: 0, index: 3)
+        enc.setBuffer(horizBuf!, offset: 0, index: 0)
+        enc.setBuffer(vXminBuf!, offset: 0, index: 1)
+        enc.setBuffer(vCntBuf!, offset: 0, index: 2)
+        enc.setBuffer(vCoeffBuf!, offset: 0, index: 3)
         enc.setBuffer(patchesBuf, offset: 0, index: 4)
         enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.stride, index: 5)
         enc.dispatchThreads(MTLSize(width: bucket.width, height: bucket.height, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
 
-        // Helper for MPP FP16 -> FP32 GEMM
+        // Helper for MPP FP16 -> FP32/FP16 GEMM
         func encodeGemm(
             A: MTLBuffer, wOff: Int, bOff: Int, resid: MTLBuffer,
             out32: MTLBuffer, out16: MTLBuffer, M: Int, Ndim: Int, K: Int, mode: UInt32
@@ -284,17 +299,6 @@ public final class MetalVisionEncoder: @unchecked Sendable {
                                      threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
         }
 
-        func encodeCast32to16(src: MTLBuffer, dst: MTLBuffer, count: Int) {
-            var cnt = UInt32(count)
-            enc.setComputePipelineState(pso.castFP32ToFP16)
-            enc.setBuffer(src, offset: 0, index: 0)
-            enc.setBuffer(dst, offset: 0, index: 1)
-            enc.setBytes(&cnt, length: 4, index: 2)
-            let n4 = (count + 3) / 4
-            enc.dispatchThreads(MTLSize(width: n4, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
-        }
-
         // 2. Patch Embed + Bilinear Pos Embed -> xFP32 [N, 1024]
         encodeGemm(A: patchesBuf, wOff: patchW, bOff: patchB, resid: xFP32,
                    out32: xFP32, out16: normedFP16, M: N, Ndim: 1024, K: 1536, mode: 0)
@@ -315,10 +319,10 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             // Attention sub-block
             encodeLN(wOff: blk.norm1W, bOff: blk.norm1B)
             encodeGemm(A: normedFP16, wOff: blk.qkvW, bOff: blk.qkvB, resid: xFP32,
-                       out32: qkvFP32, out16: attnOutFP16, M: N, Ndim: 3072, K: 1024, mode: 0)
+                       out32: qkvBuf, out16: attnOutFP16, M: N, Ndim: 3072, K: 1024, mode: 0)
 
             enc.setComputePipelineState(pso.vitQKVRopeSplit)
-            enc.setBuffer(qkvFP32, offset: 0, index: 0)
+            enc.setBuffer(qkvBuf, offset: 0, index: 0)
             enc.setBuffer(wBuf, offset: tables.rotCosOff, index: 1)
             enc.setBuffer(wBuf, offset: tables.rotSinOff, index: 2)
             enc.setBuffer(qHead, offset: 0, index: 3)
@@ -340,10 +344,10 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             encodeGemm(A: attnOutFP16, wOff: blk.projW, bOff: blk.projB, resid: xFP32,
                        out32: xFP32, out16: normedFP16, M: N, Ndim: 1024, K: 1024, mode: 2)
 
-            // MLP sub-block (fused tanh GELU directly to FP16 — zero cast pass!)
+            // MLP sub-block (fused tanh GELU directly to FP16 — zero cast pass, zero mlpFP32 buffer!)
             encodeLN(wOff: blk.norm2W, bOff: blk.norm2B)
             encodeGemm(A: normedFP16, wOff: blk.fc1W, bOff: blk.fc1B, resid: xFP32,
-                       out32: mlpFP32, out16: mlpFP16, M: N, Ndim: 4096, K: 1024, mode: 1)
+                       out32: xFP32, out16: mlpFP16, M: N, Ndim: 4096, K: 1024, mode: 1)
             encodeGemm(A: mlpFP16, wOff: blk.fc2W, bOff: blk.fc2B, resid: xFP32,
                        out32: xFP32, out16: normedFP16, M: N, Ndim: 1024, K: 4096, mode: 2)
         }
@@ -351,9 +355,9 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         // 4. Spatial Merger: LN(dim=1024) -> view as [T=N/4, 4096] -> fc1 (direct FP16 erf GELU!) -> fc2 -> outBuf [T, 2560] half
         encodeLN(wOff: mergerNormW, bOff: mergerNormB)
         encodeGemm(A: normedFP16, wOff: mergerFc1W, bOff: mergerFc1B, resid: xFP32,
-                   out32: mlpFP32, out16: mlpFP16, M: T, Ndim: 4096, K: 4096, mode: 3)
+                   out32: xFP32, out16: mlpFP16, M: T, Ndim: 4096, K: 4096, mode: 3)
         encodeGemm(A: mlpFP16, wOff: mergerFc2W, bOff: mergerFc2B, resid: xFP32,
-                   out32: mlpFP32, out16: outBuf, M: T, Ndim: 2560, K: 4096, mode: 4)
+                   out32: xFP32, out16: outBuf, M: T, Ndim: 2560, K: 4096, mode: 4)
 
         enc.endEncoding()
         cb.commit()

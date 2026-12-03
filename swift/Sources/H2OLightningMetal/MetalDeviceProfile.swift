@@ -10,7 +10,7 @@ public struct MetalDeviceProfile: Sendable, Equatable {
         public var errorDescription: String? {
             switch self {
             case .metal4Unsupported(let name):
-                return "Metal 4 (MTLGPUFamily.metal4) is not supported on GPU '\(name)'. H2OLightningMetal requires an Apple Silicon Mac (M1+) running macOS 26.0+."
+                return "Metal 4 (MTLGPUFamily.metal4) is not supported on GPU '\(name)'. H2OLightningMetal requires an Apple Silicon Mac (M1+) running macOS 26.2+."
             }
         }
     }

@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SHADER_DIR="$SCRIPT_DIR/Sources/H2OLightningMetal/Shaders"
 OUT_DIR="$SCRIPT_DIR/Sources/H2OLightningMetal/Resources"
-MIN_OS="26.0"
+MIN_OS="26.2"
 VERIFY_ARCHS=0
 
 for arg in "$@"; do
