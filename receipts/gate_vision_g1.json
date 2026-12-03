@@ -1,0 +1,119 @@
+{
+  "asset": "/Users/mlockyer/Downloads/H2O-Lightning-4B/exports/vision/aot_mac/h2o_lightning_4b_vision_fp16w32.h16c.aimodelc",
+  "load_seconds": 0.0,
+  "worst_image_cosine": 0.9999999774484525,
+  "worst_row_cosine": 0.9999998342325992,
+  "red_arm_raster_cosine": 0.4103736678911498,
+  "red_arm_raster_worst_row": 0.1797719373889823,
+  "passed": true,
+  "records": [
+    {
+      "bucket": "s448",
+      "image": "desktop_ui_16x9",
+      "eager_cos": 0.9999999783451682,
+      "eager_worst_row": 0.9999999462200622,
+      "coreai_cos": 0.9999999781551762,
+      "coreai_worst_row": 0.9999999614227325,
+      "latency_ms": 60.7
+    },
+    {
+      "bucket": "s448",
+      "image": "mobile_receipt_9x16",
+      "eager_cos": 0.999999978394,
+      "eager_worst_row": 0.9999999592660617,
+      "coreai_cos": 0.9999999780649014,
+      "coreai_worst_row": 0.9999999491042891,
+      "latency_ms": 60.25
+    },
+    {
+      "bucket": "s448",
+      "image": "square_chart_1x1",
+      "eager_cos": 0.9999999789310864,
+      "eager_worst_row": 0.9999999643046013,
+      "coreai_cos": 0.9999999789908208,
+      "coreai_worst_row": 0.9999999642725108,
+      "latency_ms": 60.3
+    },
+    {
+      "bucket": "l960x544",
+      "image": "desktop_ui_16x9",
+      "eager_cos": 0.9999999785276034,
+      "eager_worst_row": 0.9999999578709077,
+      "coreai_cos": 0.9999999784341006,
+      "coreai_worst_row": 0.9999999587184012,
+      "latency_ms": 164.18
+    },
+    {
+      "bucket": "l960x544",
+      "image": "mobile_receipt_9x16",
+      "eager_cos": 0.9999999787187046,
+      "eager_worst_row": 0.9999999555507694,
+      "coreai_cos": 0.9999999782525544,
+      "coreai_worst_row": 0.9999999527171766,
+      "latency_ms": 161.9
+    },
+    {
+      "bucket": "l960x544",
+      "image": "square_chart_1x1",
+      "eager_cos": 0.9999999779280152,
+      "eager_worst_row": 0.9999999582713897,
+      "coreai_cos": 0.999999977897653,
+      "coreai_worst_row": 0.9999999606134242,
+      "latency_ms": 163.76
+    },
+    {
+      "bucket": "p544x960",
+      "image": "desktop_ui_16x9",
+      "eager_cos": 0.9999999780305265,
+      "eager_worst_row": 0.9999999083314118,
+      "coreai_cos": 0.9999999774484525,
+      "coreai_worst_row": 0.9999998342325992,
+      "latency_ms": 162.54
+    },
+    {
+      "bucket": "p544x960",
+      "image": "mobile_receipt_9x16",
+      "eager_cos": 0.999999978604169,
+      "eager_worst_row": 0.9999999457892986,
+      "coreai_cos": 0.9999999785555966,
+      "coreai_worst_row": 0.9999999400452603,
+      "latency_ms": 163.47
+    },
+    {
+      "bucket": "p544x960",
+      "image": "square_chart_1x1",
+      "eager_cos": 0.9999999784848109,
+      "eager_worst_row": 0.9999999609261729,
+      "coreai_cos": 0.9999999784205742,
+      "coreai_worst_row": 0.9999999609478927,
+      "latency_ms": 163.87
+    },
+    {
+      "bucket": "s896",
+      "image": "desktop_ui_16x9",
+      "eager_cos": 0.9999999780479265,
+      "eager_worst_row": 0.999999923796244,
+      "coreai_cos": 0.9999999781199655,
+      "coreai_worst_row": 0.9999999456054816,
+      "latency_ms": 421.76
+    },
+    {
+      "bucket": "s896",
+      "image": "mobile_receipt_9x16",
+      "eager_cos": 0.9999999779304188,
+      "eager_worst_row": 0.999999951562551,
+      "coreai_cos": 0.9999999778676586,
+      "coreai_worst_row": 0.9999999183002495,
+      "latency_ms": 415.38
+    },
+    {
+      "bucket": "s896",
+      "image": "square_chart_1x1",
+      "eager_cos": 0.9999999782300837,
+      "eager_worst_row": 0.9999999614790716,
+      "coreai_cos": 0.9999999782342865,
+      "coreai_worst_row": 0.9999999434247907,
+      "latency_ms": 414.93
+    }
+  ]
+}

@@ -682,10 +682,9 @@ public final class H2ODecider: @unchecked Sendable {
         }
 
         // Two-way `present` check reusing already-encoded `enc.embeds` directly!
-        let target = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
         let presUser = PromptContract.buildUserTurn(
             stateText: "",
-            instructions: "\(BoxJSONGrammarFSM.boxPresentQuestion)\(target)",
+            instructions: BoxJSONGrammarFSM.boxPresentQuestion(for: instructions),
             optionDescriptions: ["yes", "no"],
             wideLabels: config.wideLabels.map(\.label),
             trim: true,

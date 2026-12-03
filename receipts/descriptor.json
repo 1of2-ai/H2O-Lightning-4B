@@ -1,0 +1,88 @@
+{
+  "name": "H2O-Lightning-4B-CoreAI",
+  "source_repo": "h2oai/H2O-Lightning-4B",
+  "source_version": "v2.0.3",
+  "license": "Apache-2.0",
+  "min_os": {
+    "iOS": "27.2",
+    "macOS": "27.2"
+  },
+  "architecture": {
+    "backbone": "Qwen3.5-4B hybrid (24x GatedDeltaNet + 8x Full-Attn), dynamic nn.Linear + native GatedDeltaUpdate",
+    "quantization": "q4_km_attn6 (128x 6-bit k-means, 72x 4-bit k-means, 49x FP16, int8 embeddings, FP16 300-row readout_lm_head)",
+    "vision": "Qwen3.5 ViT FP16-storage / FP32-compute, 4 shared-weight aspect buckets (s448, l960x544, p544x960, s896)",
+    "features": [
+      "two_way_bidirectional",
+      "yfr_residual_calibrator",
+      "noul_floor_0.801",
+      "idk_cutoff_0.80",
+      "wide_labels_255",
+      "box_constrained_json_platt",
+      "multi_image_up_to_4"
+    ]
+  },
+  "total_per_device_bytes": 3602331719,
+  "total_per_device_gib": 3.355,
+  "aot_closures": [
+    {
+      "tag": "macOS_h16c_vision",
+      "name": "h2o_lightning_4b_vision_fp16w32.h16c.aimodelc",
+      "bytes": 701878480,
+      "gb": 0.654
+    },
+    {
+      "tag": "iOS_h16p_vision",
+      "name": "h2o_lightning_4b_vision_fp16w32.h16p.aimodelc",
+      "bytes": 701878461,
+      "gb": 0.654
+    },
+    {
+      "tag": "iOS_h17p_vision",
+      "name": "h2o_lightning_4b_vision_fp16w32.h17p.aimodelc",
+      "bytes": 701878461,
+      "gb": 0.654
+    },
+    {
+      "tag": "iOS_h18p_vision",
+      "name": "h2o_lightning_4b_vision_fp16w32.h18p.aimodelc",
+      "bytes": 701878461,
+      "gb": 0.654
+    },
+    {
+      "tag": "iOS_h19p_vision",
+      "name": "h2o_lightning_4b_vision_fp16w32.h19p.aimodelc",
+      "bytes": 701878461,
+      "gb": 0.654
+    },
+    {
+      "tag": "macOS_h16c_backbone",
+      "name": "h2o_lightning_4b_backbone_q4km_attn6.h16c.aimodelc",
+      "bytes": 2900453261,
+      "gb": 2.701
+    },
+    {
+      "tag": "iOS_h16p_backbone",
+      "name": "h2o_lightning_4b_backbone_q4km_attn6.h16p.aimodelc",
+      "bytes": 2900453258,
+      "gb": 2.701
+    },
+    {
+      "tag": "iOS_h17p_backbone",
+      "name": "h2o_lightning_4b_backbone_q4km_attn6.h17p.aimodelc",
+      "bytes": 2900453258,
+      "gb": 2.701
+    },
+    {
+      "tag": "iOS_h18p_backbone",
+      "name": "h2o_lightning_4b_backbone_q4km_attn6.h18p.aimodelc",
+      "bytes": 2900453258,
+      "gb": 2.701
+    },
+    {
+      "tag": "iOS_h19p_backbone",
+      "name": "h2o_lightning_4b_backbone_q4km_attn6.h19p.aimodelc",
+      "bytes": 2900453258,
+      "gb": 2.701
+    }
+  ]
+}

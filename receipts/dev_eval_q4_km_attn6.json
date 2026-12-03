@@ -1,0 +1,89 @@
+{
+  "config": "configs/dynamic_q4_km_attn6.yaml",
+  "emb_fp16": false,
+  "size_est": {
+    "n_4bit": 72,
+    "n_6bit": 128,
+    "n_8bit": 0,
+    "n_fp16_linear": 49,
+    "emb_gb": 0.593,
+    "lut_gb": 2.097,
+    "fp16_gb": 0.009,
+    "backbone_est_gb": 2.7,
+    "total_with_vision_est_gb": 3.354
+  },
+  "probe_sep": 0.20614,
+  "probe_drift_raw": 0.01788,
+  "probe_drift_yfr": 0.02534,
+  "dev_matches": "9/9",
+  "dev_mean_raw_dp": 0.0076,
+  "dev_max_raw_dp": 0.02282,
+  "dev_mean_yfr_dp": 0.00932,
+  "dev_max_yfr_dp": 0.04438,
+  "dev_min_res_cos": 0.970577,
+  "records": [
+    {
+      "id": "dev_t_choice_ops",
+      "match": true,
+      "raw_dp": 0.00494,
+      "yfr_dp": 0.00331,
+      "min_res_cos": 0.987902
+    },
+    {
+      "id": "dev_t_noul_outage",
+      "match": true,
+      "raw_dp": 0.0121,
+      "yfr_dp": 0.0,
+      "min_res_cos": 0.977881
+    },
+    {
+      "id": "dev_t_score_urgency",
+      "match": true,
+      "raw_dp": 0.02282,
+      "yfr_dp": 0.02238,
+      "min_res_cos": 0.989047
+    },
+    {
+      "id": "dev_t_wide40",
+      "match": true,
+      "raw_dp": 0.01459,
+      "yfr_dp": 0.04438,
+      "min_res_cos": 0.987144
+    },
+    {
+      "id": "dev_t_idk_unanswerable",
+      "match": true,
+      "raw_dp": 0.00442,
+      "yfr_dp": 0.00229,
+      "min_res_cos": 0.970577
+    },
+    {
+      "id": "dev_t_control_escape",
+      "match": true,
+      "raw_dp": 0.00017,
+      "yfr_dp": 0.0,
+      "min_res_cos": 0.978722
+    },
+    {
+      "id": "dev_v_desktop_16x9",
+      "match": true,
+      "raw_dp": 0.00242,
+      "yfr_dp": 0.00028,
+      "min_res_cos": 0.982055
+    },
+    {
+      "id": "dev_v_receipt_9x16",
+      "match": true,
+      "raw_dp": 0.0045,
+      "yfr_dp": 0.00274,
+      "min_res_cos": 0.974499
+    },
+    {
+      "id": "dev_v_multi4_images",
+      "match": true,
+      "raw_dp": 0.00243,
+      "yfr_dp": 0.0085,
+      "min_res_cos": 0.984364
+    }
+  ]
+}

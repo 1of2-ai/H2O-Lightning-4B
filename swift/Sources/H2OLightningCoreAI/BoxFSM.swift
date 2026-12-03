@@ -19,13 +19,27 @@ public struct BoxResult: Sendable, Codable {
 }
 
 public final class BoxJSONGrammarFSM: @unchecked Sendable {
-    public static let boxSystem = "You are a helpful assistant."
-    public static let boxUserPrefix = "Locate the exact region for: "
-    public static let boxUserSuffix = "\nReturn JSON only as {\"bbox_2d\": [x1, y1, x2, y2]} with coordinates in 0..1000."
-    public static let boxPresentQuestion = "Is the following target clearly visible in the image? Target: "
+    public static let boxSystem = "You are a vision grounding engine. You locate the target named in the request in the image and reply with its bounding box as JSON."
     public static let maxTokens = 32
     public static let calA = 0.7165
     public static let calB = 2.1989
+
+    private static let backtickRegex = try! NSRegularExpression(pattern: #"`([^`]+)`"#)
+    private static let trailingInBacktickRegex = try! NSRegularExpression(pattern: #"\s+in\s+`[^`]+`\s*$"#)
+
+    public static func boxTargetText(_ instructions: String) -> String {
+        let trimmed = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let r1 = NSRange(location: 0, length: (trimmed as NSString).length)
+        let s1 = trailingInBacktickRegex.stringByReplacingMatches(in: trimmed, range: r1, withTemplate: "")
+        let r2 = NSRange(location: 0, length: (s1 as NSString).length)
+        let s2 = backtickRegex.stringByReplacingMatches(in: s1, range: r2, withTemplate: "$1")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return s2.isEmpty ? "the target" : s2
+    }
+
+    public static func boxPresentQuestion(for instructions: String) -> String {
+        "Is \(boxTargetText(instructions)) visible in the image?"
+    }
 
     public struct StepRecord: Sendable {
         public let tokenId: Int
@@ -78,7 +92,12 @@ public final class BoxJSONGrammarFSM: @unchecked Sendable {
     }
 
     public static func buildGroundingChatText(instructions: String, numImages: Int = 1) -> String {
-        let userText = "\(boxUserPrefix)\(instructions.trimmingCharacters(in: .whitespacesAndNewlines))\(boxUserSuffix)"
+        let userText = """
+        \(instructions)
+
+        Find it in the image and return exactly one bounding box. Reply with JSON only, no explanation.
+        Format: {"bbox_2d": [x1, y1, x2, y2]} where the coordinates are integers from 0 to 1000, relative to the image width and height.
+        """
         return PromptContract.buildChatText(system: boxSystem, userText: userText, numImages: numImages, quote: true)
     }
 
