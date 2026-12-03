@@ -1,7 +1,9 @@
-"""Assemble final macOS 27.2+ shipping bundles under `exports/release/`:
-  1. `H2O-Lightning-4B-Metal-v2.0.3/`  — Primary bare-metal Metal 4 / MPP bundle (single 4.075 GiB
-     zero-copy `mmap` `.h2ometal` payload + verbatim H2O v2.0.3 assets + Metal receipts + SHA256SUMS).
-  2. `H2O-Lightning-4B-CoreAI-v2.0.3/` — Reference universal portable `.aimodel` Core AI bundle.
+"""Assemble final macOS shipping bundles under `exports/release/`:
+  1. `H2O-Lightning-4B-Metal-v2.0.3/`         — Primary bare-metal Metal 4 / MPP bundle (macOS 26.2+,
+     4.075 GiB `affine_q4_q8_g32` zero-copy `mmap` `.h2ometal` + verbatim H2O assets + receipts + SHA256SUMS).
+  2. `H2O-Lightning-4B-Metal-Compact-v2.0.3/` — Compact 8 GB-friendly Metal 4 / MPP bundle (macOS 26.2+,
+     3.404 GiB `affine_q4_all_g32`, ~2.17 GiB active backbone + verbatim H2O assets + receipts + SHA256SUMS).
+  3. `H2O-Lightning-4B-CoreAI-v2.0.3/`        — Reference universal portable `.aimodel` Core AI bundle (macOS 27.0+).
 """
 
 from __future__ import annotations
@@ -46,12 +48,37 @@ def copy_verbatim_h2o(model_dir: Path, dst: Path) -> None:
     shutil.copytree(model_dir / "tokenizer", dst / "tokenizer")
 
 
-def package_metal(model_dir: Path) -> None:
-    weights_src = ROOT / "exports/metal/h2o_lightning_4b_q4q8.h2ometal"
+def package_metal(model_dir: Path, compact: bool = False) -> None:
+    if compact:
+        weights_src = ROOT / "exports/metal/h2o_lightning_4b_q4_compact.h2ometal"
+        rel = ROOT / "exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3"
+        bundle_name = "H2O-Lightning-4B-Metal-Compact"
+        receipt_files = (
+            "receipts/gate_metal_vision_g1.json",
+            "receipts/gate_metal_compact_all.json",
+            "receipts/bench_metal_compact.json",
+        )
+        quant_desc = (
+            "affine_q4_all_g32 (13x int8_g32 boundary layers 0 & 31, 187x uint4_g32 interior GDN/Full-Attn/MLP, "
+            "49x FP16, per-row int8 embeddings, exact 283-row readout_lm_head; ~2.17 GiB active backbone for 8 GB+ Macs)"
+        )
+    else:
+        weights_src = ROOT / "exports/metal/h2o_lightning_4b_q4q8.h2ometal"
+        rel = ROOT / "exports/release/H2O-Lightning-4B-Metal-v2.0.3"
+        bundle_name = "H2O-Lightning-4B-Metal"
+        receipt_files = (
+            "receipts/gate_metal_vision_g1.json",
+            "receipts/gate_metal_all.json",
+            "receipts/bench_metal.json",
+        )
+        quant_desc = (
+            "affine_q4_q8_g32 (128x int8_g32, 72x uint4_g32, 49x FP16, per-row int8 embeddings, "
+            "exact 283-row readout_lm_head; ~2.85 GiB active backbone)"
+        )
+
     if not weights_src.exists():
         raise FileNotFoundError(f"Missing Metal weights archive: {weights_src}")
 
-    rel = ROOT / "exports/release/H2O-Lightning-4B-Metal-v2.0.3"
     if rel.exists():
         shutil.rmtree(rel)
     rel.mkdir(parents=True)
@@ -60,34 +87,35 @@ def package_metal(model_dir: Path) -> None:
 
     # Copy Metal receipts
     (rel / "receipts").mkdir()
-    for rname in (
-        "receipts/gate_metal_vision_g1.json",
-        "receipts/gate_metal_all.json",
-        "receipts/bench_metal.json",
-    ):
+    for rname in receipt_files:
         p = ROOT / rname
         if p.exists():
             shutil.copy2(p, rel / "receipts" / p.name)
 
-    # Symlink the single 4.075 GiB zero-copy mmap payload directly at bundle root for H2OMetalDecider(bundleDir:)
+    # Symlink the single zero-copy mmap payload directly at bundle root for H2OMetalDecider(bundleDir:)
     (rel / weights_src.name).symlink_to(weights_src)
     w_bytes = weights_src.stat().st_size
 
     descriptor = {
-        "name": "H2O-Lightning-4B-Metal",
+        "name": bundle_name,
         "source_repo": "h2oai/H2O-Lightning-4B",
         "source_version": "v2.0.3",
         "license": "Apache-2.0",
-        "min_os": {"macOS": "27.2"},
+        "min_os": {"macOS": "26.2"},
         "engine": "H2OLightningMetal (Swift 6.4 + Metal 4.0 + MetalPerformancePrimitives, zero third-party deps)",
-        "hardware": "Apple Silicon Mac (M1-M6+, zero runtime shader compilation via precompiled .metallib)",
+        "hardware": "Apple Silicon Mac M1-M6+ (auto-profiled runtime dispatch: M1/M2 low-reg, M3/M4 Dynamic Caching, M5/M6 NAX)",
         "architecture": {
-            "backbone": "Qwen3.5-4B hybrid (24x Chunked WY FP32-MMA GatedDeltaNet + 8x Metal 4 MPP FlashAttention-2)",
-            "quantization": "affine_q4_q8_g32 (128x int8_g32, 72x uint4_g32, 49x FP16, per-row int8 embeddings, exact 283-row readout_lm_head)",
-            "vision": "Qwen3.5 ViT FP16-GEMM / FP32-LN-residual + MPP FlashAttention-2 + GPU bit-exact Pillow BICUBIC across 6 buckets (s448, l960x544, p544x960, s896, l1280x736, p736x1280)",
+            "backbone": "Qwen3.5-4B hybrid (24x Chunked WY FP32-MMA/MPP GatedDeltaNet + 8x Metal 4 MPP FlashAttention-2 + Split-K GQA decode)",
+            "quantization": quant_desc,
+            "vision": "Qwen3.5 ViT FP16-GEMM / FP32-LN-residual + FP16 QKV + MPP FlashAttention-2 + GPU bit-exact Pillow BICUBIC across 6 buckets (s448, l960x544, p544x960, s896, l1280x736, p736x1280)",
             "box_ctx": 4096,
             "features": [
                 "zero_copy_mmap_2ms_load",
+                "aliased_lazy_gpu_scratch_65mib_8gb_mac",
+                "runtime_m1_to_m6_chip_profiling",
+                "m1_m2_low_register_fa2_and_swiglu_fallback",
+                "m5_m6_nax_native_int8_uint4_mpp_and_mpp_gdn",
+                "splitk_gqa_decode_attention",
                 "two_way_bidirectional",
                 "yfr_residual_calibrator",
                 "noul_floor_0.801",
@@ -113,7 +141,7 @@ def package_metal(model_dir: Path) -> None:
     lines.append(f"{sha256_file(weights_src)}  {weights_src.name}")
     (rel / "SHA256SUMS").write_text("\n".join(lines) + "\n")
     print(
-        f"Packaged Metal macOS release bundle at {rel} "
+        f"Packaged {bundle_name} macOS release bundle at {rel} "
         f"({descriptor['total_bundle_gib']} GiB single .h2ometal payload, {len(lines)} SHA256 entries)"
     )
 
@@ -207,11 +235,13 @@ def package_coreai(model_dir: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--target", choices=("metal", "coreai", "all"), default="all")
+    ap.add_argument("--target", choices=("metal", "metal-compact", "coreai", "all"), default="all")
     args = ap.parse_args()
     model_dir = ROOT / "models" / "h2o-lightning-4b-v2.0.3"
     if args.target in ("metal", "all"):
-        package_metal(model_dir)
+        package_metal(model_dir, compact=False)
+    if args.target in ("metal-compact", "all"):
+        package_metal(model_dir, compact=True)
     if args.target in ("coreai", "all"):
         package_coreai(model_dir)
 

@@ -1,0 +1,53 @@
+{
+  "arena_scratch_mib" : 433.676025390625,
+  "backend" : "metal",
+  "box_960x544_warm_wall_ms" : 1037.4839159999999,
+  "box_raw_text" : "{\"bbox_2d\": [667, 708, 893, 810]}",
+  "gpu_profile" : {
+    "decode_split_k" : 4,
+    "default_initial_max_seq" : 2048,
+    "device_name" : "Apple M4 Max",
+    "gpu_tier" : "dynamic_caching",
+    "low_reg_fallback" : false,
+    "native_quant_mpp" : false,
+    "nax_enabled" : false,
+    "nax_mode" : "auto",
+    "qmv_max_m" : 4,
+    "scale_class" : "max",
+    "working_set_gib" : 107.5
+  },
+  "images" : {
+    "l960x544" : {
+      "backbone_ms" : 354.69416665728204,
+      "seq_len" : 595,
+      "total_ms" : 486.35599997942336,
+      "vision_ms" : 131.66183332214132
+    },
+    "l1280x736" : {
+      "backbone_ms" : 630.46074999147095,
+      "seq_len" : 1005,
+      "total_ms" : 928.11687500216067,
+      "vision_ms" : 297.65612501068972
+    },
+    "s448" : {
+      "backbone_ms" : 177.24499999894761,
+      "seq_len" : 281,
+      "total_ms" : 226.7228749988135,
+      "vision_ms" : 49.47787499986589
+    }
+  },
+  "init_ms" : 605.72524999999996,
+  "mmap_ms" : 2.1199169999999996,
+  "prefix_batch_8_decisions_per_sec" : 38.623848499962698,
+  "prefix_batch_8_ms_per_decision" : 25.890739499999999,
+  "prefix_followup_p50_ms" : 42.17937498469837,
+  "prefix_session_setup_ms" : 417.30900001130067,
+  "text_batch_20_decisions_per_sec" : 15.794336685660761,
+  "text_batch_20_ms_per_decision" : 63.313833299999999,
+  "text_cold_first_ms" : 90.844000020297244,
+  "text_seq_len" : 109,
+  "text_warm_min_ms" : 80.198416661005467,
+  "text_warm_p50_ms" : 81.947750004474074,
+  "vision_scratch_mib" : 95.173583984375,
+  "weights_recipe" : "affine_q4_all_g32"
+}

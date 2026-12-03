@@ -1,56 +1,62 @@
-# H2O-Lightning-4B (`v2.0.3`) — Native Metal 4 / MPP & Core AI Engine (macOS 27.2+)
+# H2O-Lightning-4B (`v2.0.3`) — Native Metal 4 / MPP & Core AI Engine (macOS 26.2+)
 
-Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** inference engine (`H2OLightningMetal`) and reference Apple Core AI port (`H2OLightningCoreAI`) for **[h2oai/H2O-Lightning-4B](https://huggingface.co/h2oai/H2O-Lightning-4B) (`v2.0.3`, Apache-2.0)** with 100% `/v1/systemone` contract parity on Apple Silicon Macs (M1–M6+, macOS 27.2+).
+Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** inference engine (`H2OLightningMetal`, **macOS 26.2+** across **M1–M6+**) and reference Apple Core AI port (`H2OLightningCoreAI`, macOS 27.0+) for **[h2oai/H2O-Lightning-4B](https://huggingface.co/h2oai/H2O-Lightning-4B) (`v2.0.3`, Apache-2.0)** with 100% `/v1/systemone` contract parity.
 
 ## Measured Performance — Pure Metal 4 (`H2OLightningMetal`) vs Apple Core AI (M4 Max, 40-Core GPU)
 
-| Metric / Workload | Apple Core AI (`.aimodel`) | Pure Metal 4 (`H2OLightningMetal`) | Speedup |
-|---|---:|---:|---:|
-| **Cold Start (Init / Weight Load)** | 15–53 s | **0.56–0.60 s** (`mmap`: **2–21 ms**) | **25–90× faster** |
-| **Full 22-Item Gate Suite + Probe (Cold)** | 144.95 s | **11.95 s** | **12.1× faster** |
-| **Text `S = 93` (warm)** | ~165 ms | **64.4 ms** | **2.56× faster** |
-| **Text `S = 109` (warm p50)** | 165.4 ms (`6.0 dec/s`) | **80.3 ms** (`12.5 dec/s`) | **2.06× faster** |
-| **Packed Batch Text (`20× S = 109`, `decideBatch`)** | 165.4 ms/dec (`6.0 dec/s`) | **65.6 ms/dec** (**15.25 dec/s**) | **2.52× faster** |
-| **Cached Prefix Follow-Up (`PrefixSession`, `S ≈ 40`)** | N/A | **43.6 ms** (`22.9 dec/s`) | **NEW** |
-| **Packed Prefix Batch (`8×` Qs on cached `960×544` image)** | N/A (`~4,966 ms` uncached) | **26.7 ms/dec** (**37.48 dec/s**) | **23× vs Core AI** |
-| **Image `s448` (`S = 281`, total)** | 409.5 ms (`70–127` vis) | **221.4 ms** (`48.3` vis + `173.2` bb) | **1.85× faster** |
-| **Image `l960x544` (`S = 595`, total)** | 620.8 ms (`182–253` vis) | **477.5 ms** (`130.8` vis + `346.7` bb) | **1.30× faster** |
-| **Image `l1280x736` (`S = 1005`, total)** | ~1,150 ms (`650+` vis) | **866.2 ms** (`289.7` vis + `576.5` bb) | **1.33× faster** |
-| **`Box` Localization (`960×544`, warm wall)** | 1,910 ms | **1,077.1 ms** (absent: `624.7 ms`) | **1.77× faster** |
-| **Sustained End-to-End Backbone FLOP Rate** | — | **12.7–13.3 TFLOPS** (`92–96%` of `MPSMatrixMultiplication`) | Hardware floor |
+| Metric / Workload | Apple Core AI (`.aimodel`) | Metal Standard (`q4q8`, `2.85 GiB` active) | Metal Compact (`q4_compact`, `2.17 GiB` active) | Speedup vs Core AI |
+|---|---:|---:|---:|---:|
+| **Cold Start (Init / Weight Load)** | 15–53 s | **579 ms** (`mmap`: **2–10 ms**) | **606 ms** (`mmap`: **2.1 ms**) | **25–90× faster** |
+| **Full 22-Item Gate Suite + Probe (Cold)** | 144.95 s | **15.80 s** | **13.07 s** | **9.2–11.1× faster** |
+| **Text `S = 93` (warm)** | ~165 ms | **64.2 ms** | **63.9 ms** | **2.58× faster** |
+| **Text `S = 109` (warm p50)** | 165.4 ms (`6.0 dec/s`) | **80.6 ms** (`12.4 dec/s`) | **81.9 ms** (`12.2 dec/s`) | **2.05× faster** |
+| **Packed Batch Text (`20× S = 109`, `decideBatch`)** | 165.4 ms/dec (`6.0 dec/s`) | **63.0 ms/dec** (**15.86 dec/s**) | **63.3 ms/dec** (**15.79 dec/s**) | **2.62× faster** |
+| **Cached Prefix Follow-Up (`PrefixSession`, `S ≈ 40`)** | N/A | **43.3 ms** (`23.1 dec/s`) | **42.2 ms** (`23.7 dec/s`) | **NEW** |
+| **Packed Prefix Batch (`8×` Qs on cached `960×544` image)** | N/A (`~4,966 ms` uncached) | **26.4 ms/dec** (**37.94 dec/s**) | **25.9 ms/dec** (**38.62 dec/s**) | **23× vs Core AI** |
+| **Image `s448` (`S = 281`, total)** | 409.5 ms (`70–127` vis) | **220.1 ms** (`48.0` vis + `172.1` bb) | **226.7 ms** (`49.5` vis + `177.2` bb) | **1.86× faster** |
+| **Image `l960x544` (`S = 595`, total)** | 620.8 ms (`182–253` vis) | **479.3 ms** (`130.6` vis + `348.7` bb) | **486.4 ms** (`131.7` vis + `354.7` bb) | **1.30× faster** |
+| **Image `l1280x736` (`S = 1005`, total)** | ~1,150 ms (`650+` vis) | **851.9 ms** (`289.1` vis + `562.7` bb) | **928.1 ms** (`297.7` vis + `630.5` bb) | **1.35× faster** |
+| **`Box` Localization (`960×544`, warm wall)** | 1,910 ms | **1,070.6 ms** (absent: `621.1 ms`) | **1,037.5 ms** (absent: `591.5 ms`) | **1.84× faster** |
+| **Text-Only Scratch RAM (`S=512` / `S=1024`)** | — | **64.5 MiB** (8 GB Mac) / **128.4 MiB** (16 GB+) | **64.5 MiB** (8 GB Mac) / **128.4 MiB** (16 GB+) | **17.4× smaller** vs unaliased |
 
-## Engine Architecture (`H2OLightningMetal`)
+## Cross-Chip Apple Silicon Architecture (M1–M6+, macOS 26.2+)
 
-- **Zero-Copy `mmap` Binary Archive (`h2o_lightning_4b_q4q8.h2ometal`, `4.075 GiB`):** Single 16 KB page-aligned `H2OMETL1` archive (`684` 256-byte-aligned tensors) mapped via `makeBuffer(bytesNoCopy:)` in **~2–20 ms**, with pre-fused `gdn.qkvz`, `gdn.ab`, `attn.qgkv`, pre-baked `1 + w` RMSNorm weights, and precomputed 6-bucket bilinear pos/rotary tables.
-- **Hardware-Native Affine Quantization (`affine_q4_q8_g32`):** `128×` symmetric `int8_g32` on all Gated DeltaNet / Full-Attention projections, boundary MLPs (`0, 1, 30, 31`), and sensitive `mlp.down_proj` layers; `72×` asymmetric `uint4_g32` on bulk MLPs; `49×` FP16 on `in_proj_a`/`in_proj_b` + padded `readout_lm_head`; per-row `int8` embeddings. Tighter BF16 calibration parity than Core AI (`heldout` mean `raw_dp = 0.0036` vs `0.0144`).
-- **Custom Precompiled Metal 4.0 + `MPP` Shaders (`H2OLightningShaders.metallib`, zero runtime compilation):**
-  - **Adaptive Quantized MPP MatMuls (`QuantMatMul.metal`):** `BM ∈ {16, 32, 64}, BN=64, BK=64` FP32-accumulating `mpp::tensor_ops::matmul2d` kernels with fused single-barrier SwiGLU (`bGate` + `bUp`), narrow `16×16` MPP for `GDN ab`, and bandwidth-saturated vectorized `qmv` (`480 GB/s`, 88% of M4 Max peak) for `M ≤ 4` / `Box` decode.
-  - **Chunked WY Parallel FP32-MMA Gated DeltaNet (`GatedDeltaNet.metal`):** Full-FP32 `simdgroup_matrix<float, 8, 8>` chunked WY (`C=64`) with parallel 16×16 block triangular inversion, single-pass causal `QK`, register-resident `S` state, read-only cache mode (`useCache = 2`) for zero-blit `PrefixSession`, and dedicated `S=1` `gdn_step_decode` (`maxOutErr = 2.79e-09` vs exact serial recurrence).
-  - **Metal 4 MPP FlashAttention-2 (`FlashAttention.metal`):** `32×64` cooperative-tensor FlashAttention-2 with in-register `exp2` online softmax and head-major KV layout for both Backbone (`D=256`, GQA 4:1, bidirectional & causal) and 24-block ViT (`D=64`, 8 KB shared memory), plus coalesced split-K `flash_attn_decode_gqa` for `S=1` decode & Layer-31 last-token pruning.
-  - **Single-Command-Buffer GPU Vision (`MetalVisionEncoder.swift`):** Bit-exact GPU Pillow 22-bit fixed-point BICUBIC resize + merge-block packing + 24-block ViT with FP16 MPP GEMMs, direct FP16 GELU epilogues, and FP32 residuals/LayerNorm returning a reusable GPU-resident `EncodedImageBuffer` across all 6 buckets (`s448`, `l960x544`, `p544x960`, `s896`, `l1280x736`, `p736x1280`).
-- **Full H2O `v2.0.3` Serving Contract Parity (`H2OLightningHost`):** Two-way bidirectional attention, `Y_FR` residual-stream calibrator (`calhead_4b_yfr.npz`, MD5-verified), `choice` (up to 255 `wide_labels`), `noul` (`noul_floor = 0.801`), `score`, `idk.cutoff = 0.80`, all 33 control-token escapes, up to 4 interleaved images, 3-plane interleaved M-RoPE (`[11, 11, 10]`, `θ = 1e7`), and `Box` constrained JSON decode (`box_ctx = 4096`) with Platt calibration + two-way `present`.
+`H2OLightningMetal` compiles a single precompiled `.metallib` (`-std=metal4.0 -mmacosx-version-min=26.2`, verified offline via `metal-tt` across `applegpu_g13s` M1 through `applegpu_g18g` M6) and auto-profiles the active GPU at runtime via `MetalDeviceProfile`:
+
+- **Memory Diet for 8 GB & 16 GB Macs:** Single 256B-aligned aliased GPU scratch workspace (`MetalScratchArena`) + lazy `PrefixSession`/`Box` stateful caches (`177.5 MiB` deferred until first stateful call) + lazy bucket-sized `MetalVisionEncoder` scratch (`0 MiB` for text-only, `95.2 MiB` peak at `l1280x736` after FP16 ViT QKV aliasing). Total resident footprint on an 8 GB MacBook Air with `q4_compact` is **~2.26 GiB** (`2.174 GiB` active backbone + `64.5 MiB` scratch + demand-paged embeddings).
+- **Universal GDN 2× Occupancy & Split-K Decode:** `gdn_chunk_recurrence` uses **exact `16,384 B` (16.0 KB)** static threadgroup memory — doubling threadgroup occupancy on every 32 KB Apple GPU (M1–M6). Split-K GQA decode (`splitK = 1 / 2 / 4 / 8` for Base / Pro / Max / Ultra) saturates wide GPUs during `Box` decode and Layer-31 pruning.
+- **M1 / M2 (`Apple7` / `Apple8`, static register file):** Automatically dispatches 2-half `flash_attn2_backbone_lowreg` (50% accumulator register footprint, bit-exact `0.00e+00`) and caps fused SwiGLU at `BM ≤ 32` to prevent register spilling. Base chips (`7–12` cores) keep `BM = 64` on narrow-`N` projections to halve DRAM traffic.
+- **M3 / M4 (`Apple9`, Dynamic Caching):** Dispatches adaptive `BM ∈ {16, 32, 64}` quantized MPP matmuls + FP32-MMA Chunked WY GDN + full `D = 256` MPP FlashAttention-2, sustaining **12.7–13.3 TFLOPS** (`92–96%` of `MPSMatrixMultiplication`) on M4 Max.
+- **M5 / M6+ (`Apple10+`, GPU Neural Accelerators / NAX):** Automatically activates native `half × int8_t` and `half × uint4b_format` `mpp::tensor_ops::matmul2d` (`BK = 32`, zero threadgroup dequant, `BM ∈ {64, 128}`), `BM = 128` ViT FP16 MPP, and zero-`simdgroup_matrix` MPP GatedDeltaNet (`gdn_chunk_wy_prepare_mpp` + `gdn_chunk_recurrence_mpp`), with `qmvMaxM = 8` matching the higher NAX ridge point. Supports `--nax-mode auto|native|tiled` and `--profile <preset>` for deterministic A/B benchmarking.
+
+## Choosing Between the Two Metal Weight Profiles
+
+| Bundle | Recipe | File Size | Active Backbone | Heldout Mean `raw_dp` | Heldout `Box` GT IoU | Best For |
+|---|---|---:|---:|---:|---:|---|
+| **`H2O-Lightning-4B-Metal-v2.0.3`** | `affine_q4_q8_g32` (`128` `int8`, `72` `uint4`) | `4.075 GiB` | `2.848 GiB` | **`0.0036`** (4× tighter than Core AI) | **`0.965`** | 16 GB+ Macs, M3/M4 Max & Ultra (peak prefill speed + tightest parity) |
+| **`H2O-Lightning-4B-Metal-Compact-v2.0.3`** | `affine_q4_all_g32` (`13` `int8` L0/L31, `187` `uint4`) | `3.404 GiB` | **`2.174 GiB`** | **`0.0044`** (3.3× tighter than Core AI) | **`0.956`** | **8 GB Macs**, bandwidth-bound Base/Pro chips (**-24% weight traffic**), and M5/M6 NAX (`uint4b_format`) |
 
 ## Verified Gate Summary (M4 Max, macOS 27.2.1, Xcode 27.2)
 
-| Gate | Scope | Pure Metal 4 (`H2OLightningMetal`) | Core AI Reference (`H2OLightningCoreAI`) | Receipt |
-|---|---|---|---|---|
-| **M0 / M1** | Affine quant + 16 Swift kernel/host/batch unit tests | **16/16 Swift PASS** (`GDN 2.79e-9`, `FA2 1.1e-5`, Pillow BICUBIC `0.000`, `PrefixSession 7.75e-5`, packed batch `0.00e+00`) | 8/8 pytest + 6/6 Swift Host PASS | `work/gate_m0_affine_q4q8.json` |
-| **G1 / M-G1** | 6-bucket Vision Tower vs HF FP32 | Worst img cos **`0.999980`**, worst row **`0.9972`**, `48.3 ms` (`s448`) / `130.8 ms` (`960×544`) / `289.7 ms` (`1280×736`) | Worst img cos `1.000000`, `70–127` / `182–253` / `650` ms | `receipts/gate_metal_vision_g1.json` |
-| **G2 / M-G2** | Official H2O two-way startup probe | `sep = 0.2270`, **`drift_raw = 0.0158`**, **`drift_yfr = 0.0167`**, `repeat_bit_equal = true` | `sep = 0.2067`, `drift_raw = 0.0187`, `drift_yfr = 0.0265` | `receipts/gate_metal_all.json` |
-| **G3 / M-G3 (`dev`)** | 10 text + 16:9/9:16 + 4-image + 2,681-tok + IDK + escape | **`10/10`** argmax, mean `raw_dp = 0.0058`, mean `yfr_dp = 0.0057` | `10/10` argmax, mean `raw_dp = 0.0072` | `receipts/gate_metal_all.json` |
-| **G3 / M-G3 (`heldout`)** | 7 untouched held-out text + single/multi-image items | **`7/7`** argmax, mean **`raw_dp = 0.0036`**, mean **`yfr_dp = 0.0026`** | `7/7` argmax, mean `raw_dp = 0.0144` | `receipts/gate_metal_all.json` |
-| **G4 / M-G4 (`Box`)** | 5 localization items (`dev` + `heldout`, incl. absent) | **`5/5`** valid JSON, GT IoU **`0.968` (`dev`) / `0.965` (`heldout`)**, absent `present = 0.043` (BF16 `0.034`), **`1.08 s`** | `5/5` valid JSON, GT IoU `0.968` / `0.977`, `1.91 s` | `receipts/gate_metal_all.json` |
-| **G5 / M-G5** | End-to-end Swift 6.4 CLI + latency & throughput bench | **`11.95 s`** all 22 items, **`80.3 ms`** text, **`15.25 dec/s`** batch, **`37.48 dec/s`** prefix batch | `144.95 s` all 22 items, `165.4 ms` text | `receipts/bench_metal.json` |
+| Gate | Scope | Metal Standard (`q4q8`) | Metal Compact (`q4_compact`) | Core AI Reference | Receipt |
+|---|---|---|---|---|---|
+| **M0 / M1 / XC** | Affine quant + 23 Swift kernel, occupancy, memory & M1–M6 profile tests | **23/23 Swift PASS** (`GDN 2.79e-9`, `GDN MPP 0.00e+00`, `FA2 LowReg 0.00e+00`, `Split-K 2.38e-7`, `NAX uint4b < 9.8e-4`, cross-chip `maxDP ≤ 4.3e-5`) | **Gate M0 PASS** (`dev 9/9`, `mean_raw_dp = 0.0049`) | 8/8 pytest + 6/6 Swift Host PASS | `work/gate_m0_affine_q4_all.json` |
+| **G1 / M-G1** | 6-bucket Vision Tower vs HF FP32 | Worst img cos **`0.999971`**, worst row **`0.9973`**, `48.0 / 130.6 / 289.1 ms` | Shared identical FP16 vision tower | Worst img cos `1.000000` | `receipts/gate_metal_vision_g1.json` |
+| **G2 / M-G2** | Official H2O two-way startup probe | `sep = 0.2270`, `drift_raw = 0.0158`, `drift_yfr = 0.0167`, `repeat_bit_equal = true` | `sep = 0.2175`, `drift_raw = 0.0287`, `drift_yfr = 0.0349`, `repeat_bit_equal = true` | `sep = 0.2067`, `drift_raw = 0.0187` | `receipts/gate_metal_all.json` / `gate_metal_compact_all.json` |
+| **G3 / M-G3 (`dev`)** | 10 text + 16:9/9:16 + 4-image + 2,681-tok + IDK + escape | **`10/10`** argmax, mean `raw_dp = 0.0058` | **`10/10`** argmax, mean **`raw_dp = 0.0049`** | `10/10` argmax, mean `raw_dp = 0.0072` | `receipts/gate_metal_*all.json` |
+| **G3 / M-G3 (`heldout`)** | 7 untouched held-out text + single/multi-image items | **`7/7`** argmax, mean **`raw_dp = 0.0036`**, mean `yfr_dp = 0.0026` | **`7/7`** argmax, mean **`raw_dp = 0.0044`**, mean `yfr_dp = 0.0024` | `7/7` argmax, mean `raw_dp = 0.0144` | `receipts/gate_metal_*all.json` |
+| **G4 / M-G4 (`Box`)** | 5 localization items (`dev` + `heldout`, incl. absent) | **`5/5`** valid JSON, GT IoU **`0.968` / `0.965`**, absent `0.043` | **`5/5`** valid JSON, GT IoU **`0.962` / `0.956`**, absent `0.053` | `5/5` valid JSON, GT IoU `0.968` / `0.977` | `receipts/gate_metal_*all.json` |
+| **G5 / M-G5** | End-to-end Swift 6.4 CLI + latency & throughput bench | **`80.6 ms`** text, **`15.86 dec/s`** batch, **`37.94 dec/s`** prefix batch | **`81.9 ms`** text, **`15.79 dec/s`** batch, **`38.62 dec/s`** prefix batch, **`1.04 s`** Box | `165.4 ms` text, `1.91 s` Box | `receipts/bench_metal*.json` |
 
-## Quick Usage (Swift 6.4, Pure Metal 4, macOS 27.2+)
+## Quick Usage (Swift 6.4, Pure Metal 4, macOS 26.2+)
 
 ```swift
 import H2OLightningMetal
 
-// Zero-copy mmap load (~2-20 ms) + precompiled .metallib (<10 ms)
+// Auto-detects M1..M6 GPU tier & picks q4q8 or q4_compact inside bundleDir (<20 ms mmap!)
 let decider = try H2OMetalDecider(bundleDir: metalBundleDir)
 
-// 1. Two-way text decision (~64-80 ms warm on M4 Max)
+// 1. Two-way text decision (~64-81 ms warm on M4 Max)
 let result = try decider.decide(
     type: .choice,
     stateText: "Checkout returns HTTP 500 for every customer since 09:12 UTC.",
@@ -62,7 +68,7 @@ let result = try decider.decide(
     ]
 )
 
-// 2. Shared GPU vision buffer + PrefixSession + packed multi-question batching (~26.7 ms/question!)
+// 2. Shared GPU vision buffer + PrefixSession + packed multi-question batching (~26 ms/question!)
 let img = try H2OMetalDecider.ImageInput(url: screenshotURL)
 let encoded = try decider.encodeImage(img, preferHighRes: false)
 let session = try decider.makePrefixSession(stateText: "", encodedImages: [encoded])
@@ -78,30 +84,35 @@ let box = try decider.localizeBox(instructions: "the blue Retry Payment button",
 ## Build, Test & Benchmark CLI
 
 ```bash
-# Recompile Metal 4.0 + MPP shader library (only needed after editing .metal files)
-cd swift && ./build_metallib.sh
+# Recompile Metal 4.0 + MPP shader library (macOS 26.2+) and verify M1..M6 offline translation
+./swift/build_metallib.sh --verify-archs
 
-# Run all 16 Swift unit/kernel/parity tests
-swift test
+# Run all 23 Swift unit, kernel, occupancy, memory-budget & cross-chip parity tests
+cd swift && swift test
 
-# Build release CLI and run M4 Max latency & throughput benchmarks
+# Build release CLI and benchmark either bundle (optional --profile & --nax-mode flags)
 swift build -c release
 .build/release/h2o-lightning-cli bench \
   --backend metal \
-  --model-dir ../models/h2o-lightning-4b-v2.0.3 \
-  --weights ../exports/metal/h2o_lightning_4b_q4q8.h2ometal \
+  --bundle ../exports/release/H2O-Lightning-4B-Metal-v2.0.3 \
   --image ../work/fixtures/images/dev_checkout_ui.png
+
+# Simulate 8 GB M1 Base or M5 Max native NAX profile
+.build/release/h2o-lightning-cli probe \
+  --backend metal \
+  --bundle ../exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3 \
+  --profile m1-base
 ```
 
 ## Repository Layout
 
 - `swift/Sources/H2OLightningHost/` — Shared zero-dependency Swift host modules (`Qwen35Tokenizer`, `PromptContract`, `MRoPE`, `VisionBucket`, `ImagePreprocess`, `YFRCalibrator`, `BoxJSONGrammarFSM`).
-- `swift/Sources/H2OLightningMetal/` — Bare-metal Metal 4 + MPP inference engine (`MetalWeightStore`, `MetalPipelineLibrary`, `MetalScratchArena`, `MetalVisionEncoder`, `H2OMetalDecider`), precompiled `Resources/H2OLightningShaders.metallib`, and MSL kernels (`Shaders/{QuantMatMul,GatedDeltaNet,FlashAttention,NormAndPreprocess}.metal`).
-- `swift/Sources/H2OLightningCoreAI/` — Sibling Apple Core AI reference SDK (`H2ODecider`, universal portable `.aimodel`).
-- `swift/Sources/H2OLightningCLI/` — Unified CLI supporting `--backend metal|coreai` for `probe`, `gate-g5`, and `bench`.
-- `scripts/pack_metal_weights.py` & `scripts/package_release.py` — Packs `h2o_lightning_4b_q4q8.h2ometal` and assembles `exports/release/H2O-Lightning-4B-{Metal,CoreAI}-v2.0.3/` bundles with SHA256SUMS.
+- `swift/Sources/H2OLightningMetal/` — Bare-metal Metal 4 + MPP inference engine (`MetalDeviceProfile`, `MetalWeightStore`, `MetalPipelineLibrary`, `MetalScratchArena`, `MetalVisionEncoder`, `H2OMetalDecider`), precompiled `Resources/H2OLightningShaders.metallib`, and MSL kernels (`Shaders/{QuantMatMul,GatedDeltaNet,FlashAttention,NormAndPreprocess}.metal`).
+- `swift/Sources/H2OLightningCoreAI/` — Sibling Apple Core AI reference SDK (`@available(macOS 27.0, *)`, universal portable `.aimodel`).
+- `swift/Sources/H2OLightningCLI/` — Unified CLI supporting `--backend metal|coreai`, `--profile`, and `--nax-mode` for `probe`, `gate-g5`, and `bench`.
+- `scripts/pack_metal_weights.py` & `scripts/package_release.py` — Packs `h2o_lightning_4b_q4q8.h2ometal` / `h2o_lightning_4b_q4_compact.h2ometal` and assembles `exports/release/H2O-Lightning-4B-{Metal,Metal-Compact,CoreAI}-v2.0.3/` bundles with SHA256SUMS.
 - `gates/` & `receipts/` — Authoritative BF16/FP32 oracle, affine quant gate (`quant_affine_eval.py`), end-to-end Metal gate (`gate_metal_all.py`), and JSON verification receipts.
 
 ## License
 
-Apache-2.0, matching upstream `h2oai/H2O-Lightning-4B` (`v2.0.3`). Upstream `LICENSE` and `NOTICE` are preserved verbatim in both release bundles.
+Apache-2.0, matching upstream `h2oai/H2O-Lightning-4B` (`v2.0.3`). Upstream `LICENSE` and `NOTICE` are preserved verbatim in all release bundles.
