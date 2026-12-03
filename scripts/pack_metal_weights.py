@@ -47,6 +47,38 @@ GROUP_SIZE = 32
 
 SENSITIVE_DOWN_LAYERS = {0, 1, 2, 3, 6, 9, 12, 15, 18, 21, 24, 27, 28, 29, 30, 31}
 BOUNDARY_MLP_LAYERS = {0, 1, 30, 31}
+COMPACT_TAP_DOWN_LAYERS = {0, 10, 16, 21, 26, 31}
+
+
+def use_int8_for_proj(recipe: str, layer_idx: int, proj: str) -> bool:
+    """Return True for symmetric int8_g32, False for asymmetric uint4_g32."""
+    if recipe == "affine_q4_q8_g32":
+        if proj in ("gdn.qkvz", "gdn.out", "attn.qgkv", "attn.o"):
+            return True
+        if proj == "mlp.down":
+            return layer_idx in SENSITIVE_DOWN_LAYERS
+        return layer_idx in BOUNDARY_MLP_LAYERS
+
+    if recipe == "affine_q4_compact_g32":
+        if proj in ("attn.qgkv", "attn.o"):
+            return True
+        if proj == "gdn.out":
+            return True
+        if proj == "gdn.qkvz":
+            return layer_idx == 0
+        if proj == "mlp.down":
+            return layer_idx in COMPACT_TAP_DOWN_LAYERS
+        return layer_idx in (0, 31)
+
+    if recipe == "affine_q4_ultracompact_g32":
+        if proj in ("attn.qgkv", "attn.o"):
+            return True
+        return layer_idx in (0, 31)
+
+    if recipe == "affine_q4_all_g32":
+        return layer_idx in (0, 31)
+
+    raise ValueError(f"Unknown recipe: {recipe}")
 
 
 def align_up(n: int, align: int) -> int:
@@ -226,8 +258,19 @@ class BinaryPacker:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", default="models/h2o-lightning-4b-v2.0.3")
-    ap.add_argument("--out", default="exports/metal/h2o_lightning_4b_q4q8.h2ometal")
+    ap.add_argument(
+        "--recipe",
+        choices=("affine_q4_q8_g32", "affine_q4_compact_g32", "affine_q4_ultracompact_g32", "affine_q4_all_g32"),
+        default="affine_q4_q8_g32",
+    )
+    ap.add_argument("--out", default=None)
     args = ap.parse_args()
+    if args.out is None:
+        args.out = (
+            "exports/metal/h2o_lightning_4b_q4q8.h2ometal"
+            if args.recipe == "affine_q4_q8_g32"
+            else "exports/metal/h2o_lightning_4b_q4_compact.h2ometal"
+        )
 
     t0 = time.time()
     model_dir = ROOT / args.model_dir
@@ -260,7 +303,13 @@ def main() -> None:
     packer.add_fp32("final_norm.weight", final_norm)
 
     # 2. Backbone layers (32 layers: 24 GDN + 8 Full-Attn)
-    print("Packing 32 backbone layers (affine_q4_q8_g32)...", flush=True)
+    print(f"Packing 32 backbone layers ({args.recipe})...", flush=True)
+    def add_quant(name: str, tensor: torch.Tensor, layer_idx: int, proj: str) -> None:
+        if use_int8_for_proj(args.recipe, layer_idx, proj):
+            packer.add_int8_g32(name, tensor)
+        else:
+            packer.add_uint4_g32(name, tensor)
+
     for i, ltype in enumerate(tc.layer_types):
         p = f"model.language_model.layers.{i}"
         packer.add_fp32(f"L{i}.input_norm", reader.get(f"{p}.input_layernorm.weight").float() + 1.0)
@@ -269,11 +318,11 @@ def main() -> None:
         if ltype == "linear_attention":
             qkv = reader.get(f"{p}.linear_attn.in_proj_qkv.weight")  # [8192, 2560]
             z = reader.get(f"{p}.linear_attn.in_proj_z.weight")      # [4096, 2560]
-            packer.add_int8_g32(f"L{i}.gdn.qkvz", torch.cat([qkv, z], dim=0))
+            add_quant(f"L{i}.gdn.qkvz", torch.cat([qkv, z], dim=0), i, "gdn.qkvz")
             a = reader.get(f"{p}.linear_attn.in_proj_a.weight")      # [32, 2560]
             b = reader.get(f"{p}.linear_attn.in_proj_b.weight")      # [32, 2560]
             packer.add_fp16(f"L{i}.gdn.ab", torch.cat([a, b], dim=0))
-            packer.add_int8_g32(f"L{i}.gdn.out", reader.get(f"{p}.linear_attn.out_proj.weight"))
+            add_quant(f"L{i}.gdn.out", reader.get(f"{p}.linear_attn.out_proj.weight"), i, "gdn.out")
             # conv1d.weight is [8192, 1, 4] -> transpose to [4, 8192] for coalesced channel reads!
             conv_w = reader.get(f"{p}.linear_attn.conv1d.weight").squeeze(1).transpose(0, 1).contiguous()
             packer.add_fp32(f"L{i}.gdn.conv_w", conv_w)
@@ -286,24 +335,17 @@ def main() -> None:
             q = reader.get(f"{p}.self_attn.q_proj.weight")  # [8192, 2560] (interleaved q,gate per head!)
             k = reader.get(f"{p}.self_attn.k_proj.weight")  # [1024, 2560]
             v = reader.get(f"{p}.self_attn.v_proj.weight")  # [1024, 2560]
-            packer.add_int8_g32(f"L{i}.attn.qgkv", torch.cat([q, k, v], dim=0))
-            packer.add_int8_g32(f"L{i}.attn.o", reader.get(f"{p}.self_attn.o_proj.weight"))
+            add_quant(f"L{i}.attn.qgkv", torch.cat([q, k, v], dim=0), i, "attn.qgkv")
+            add_quant(f"L{i}.attn.o", reader.get(f"{p}.self_attn.o_proj.weight"), i, "attn.o")
             packer.add_fp32(f"L{i}.attn.q_norm", reader.get(f"{p}.self_attn.q_norm.weight").float() + 1.0)
             packer.add_fp32(f"L{i}.attn.k_norm", reader.get(f"{p}.self_attn.k_norm.weight").float() + 1.0)
 
         gate_w = reader.get(f"{p}.mlp.gate_proj.weight")  # [9216, 2560]
         up_w = reader.get(f"{p}.mlp.up_proj.weight")      # [9216, 2560]
         down_w = reader.get(f"{p}.mlp.down_proj.weight")  # [2560, 9216]
-        if i in BOUNDARY_MLP_LAYERS:
-            packer.add_int8_g32(f"L{i}.mlp.gate", gate_w)
-            packer.add_int8_g32(f"L{i}.mlp.up", up_w)
-        else:
-            packer.add_uint4_g32(f"L{i}.mlp.gate", gate_w)
-            packer.add_uint4_g32(f"L{i}.mlp.up", up_w)
-        if i in SENSITIVE_DOWN_LAYERS:
-            packer.add_int8_g32(f"L{i}.mlp.down", down_w)
-        else:
-            packer.add_uint4_g32(f"L{i}.mlp.down", down_w)
+        add_quant(f"L{i}.mlp.gate", gate_w, i, "mlp.gate")
+        add_quant(f"L{i}.mlp.up", up_w, i, "mlp.up")
+        add_quant(f"L{i}.mlp.down", down_w, i, "mlp.down")
 
     # 3. Vision Tower (24 ViT blocks + patch_embed + pos_embed + 6 bucket tables + merger)
     print("Packing 24-block Vision Tower + 6 aspect bucket tables...", flush=True)
@@ -362,7 +404,7 @@ def main() -> None:
     meta = {
         "format": "H2OMETL1",
         "source_version": "v2.0.3",
-        "recipe": "affine_q4_q8_g32",
+        "recipe": args.recipe,
         "group_size": GROUP_SIZE,
         "serve_config_sha256": sha256_file(model_dir / "serve_config.json"),
         "readout_vocab_size": r_exact,

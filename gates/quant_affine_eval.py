@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 SENSITIVE_DOWN_LAYERS = {0, 1, 2, 3, 6, 9, 12, 15, 18, 21, 24, 27, 28, 29, 30, 31}
 BOUNDARY_MLP_LAYERS = {0, 1, 30, 31}
+COMPACT_TAP_DOWN_LAYERS = {0, 10, 16, 21, 26, 31}
 
 
 def quantize_dequantize_int8_g32(w: torch.Tensor, group_size: int = 32) -> torch.Tensor:
@@ -68,23 +69,55 @@ def quantize_dequantize_uint4_g32(w: torch.Tensor, group_size: int = 32) -> torc
     return dq
 
 
-def classify_linear_layer(name: str) -> str:
-    """Return 'fp16', 'int8_g32', or 'uint4_g32' matching our locked 128/72/49 sensitivity map."""
+def classify_linear_layer(name: str, recipe: str = "affine_q4_q8_g32") -> str:
+    """Return 'fp16', 'int8_g32', or 'uint4_g32' for the requested weight recipe."""
     if name.endswith("readout_lm_head") or name.endswith("in_proj_a") or name.endswith("in_proj_b"):
         return "fp16"
-    if ".linear_attn." in name or ".self_attn." in name:
-        return "int8_g32"
-    if ".mlp." in name:
-        # name looks like "layers.<idx>.mlp.<proj>"
-        parts = name.split(".")
-        idx = int(parts[parts.index("layers") + 1])
-        proj = parts[-1]
-        if proj == "down_proj" and idx in SENSITIVE_DOWN_LAYERS:
+    parts = name.split(".")
+    idx = int(parts[parts.index("layers") + 1]) if "layers" in parts else -1
+    proj = parts[-1]
+
+    if recipe == "affine_q4_q8_g32":
+        if ".linear_attn." in name or ".self_attn." in name:
             return "int8_g32"
-        if proj in ("gate_proj", "up_proj") and idx in BOUNDARY_MLP_LAYERS:
+        if ".mlp." in name:
+            if proj == "down_proj" and idx in SENSITIVE_DOWN_LAYERS:
+                return "int8_g32"
+            if proj in ("gate_proj", "up_proj") and idx in BOUNDARY_MLP_LAYERS:
+                return "int8_g32"
+            return "uint4_g32"
+        return "fp16"
+
+    if recipe == "affine_q4_compact_g32":
+        # Keep Full-Attn, GDN out_proj, boundary layers 0/31, and YFR tap-adjacent down_proj in int8_g32;
+        # pack GDN qkvz and all interior MLPs in uint4_g32 (~2.38 GiB active backbone).
+        if ".self_attn." in name:
+            return "int8_g32"
+        if ".linear_attn." in name:
+            return "int8_g32" if (proj == "out_proj" or idx == 0) else "uint4_g32"
+        if ".mlp." in name:
+            if idx in (0, 31):
+                return "int8_g32"
+            if proj == "down_proj" and idx in COMPACT_TAP_DOWN_LAYERS:
+                return "int8_g32"
+            return "uint4_g32"
+        return "fp16"
+
+    if recipe == "affine_q4_ultracompact_g32":
+        # Keep only Full-Attn + boundary layers 0/31 in int8_g32; all interior GDN + MLP in uint4_g32 (~2.28 GiB).
+        if ".self_attn." in name:
+            return "int8_g32"
+        if idx in (0, 31):
             return "int8_g32"
         return "uint4_g32"
-    return "fp16"
+
+    if recipe == "affine_q4_all_g32":
+        # Maximum uint4_g32 density: keep only boundary layers 0 and 31 in int8_g32 (~2.17 GiB active backbone).
+        if idx in (0, 31):
+            return "int8_g32"
+        return "uint4_g32"
+
+    raise ValueError(f"Unknown recipe: {recipe}")
 
 
 def cosine_1d(a: np.ndarray, b: np.ndarray) -> float:
@@ -100,6 +133,11 @@ def main() -> None:
     ap.add_argument("--manifest", default="work/fixtures/manifest.json")
     ap.add_argument("--oracle-json", default="work/fixtures/oracle_bf16.json")
     ap.add_argument("--oracle-residuals", default="work/fixtures/oracle_bf16_residuals.npz")
+    ap.add_argument(
+        "--recipe",
+        choices=("affine_q4_q8_g32", "affine_q4_compact_g32", "affine_q4_ultracompact_g32", "affine_q4_all_g32"),
+        default="affine_q4_q8_g32",
+    )
     ap.add_argument("--device", default="mps")
     ap.add_argument("--max-seq", type=int, default=1200)
     ap.add_argument("--out", default="work/gate_m0_affine_q4q8.json")
@@ -119,25 +157,27 @@ def main() -> None:
     print(f"Loaded dynamic FP16 backbone in {time.time() - t0:.2f}s", flush=True)
 
     counts = {"fp16": 0, "int8_g32": 0, "uint4_g32": 0}
-    total_bytes = sum(b.numel() * b.element_size() for b in model.embedder.buffers())
+    embed_bytes = sum(b.numel() * b.element_size() for b in model.embedder.buffers())
+    active_bytes = 0
     tq = time.time()
     for name, mod in model.core.named_modules():
         if not isinstance(mod, torch.nn.Linear):
             continue
-        kind = classify_linear_layer(name)
+        kind = classify_linear_layer(name, args.recipe)
         counts[kind] += 1
         n_el = mod.weight.numel()
         if kind == "int8_g32":
             mod.weight.copy_(quantize_dequantize_int8_g32(mod.weight))
-            total_bytes += n_el + (n_el // 32) * 2
+            active_bytes += n_el + (n_el // 32) * 2
         elif kind == "uint4_g32":
             mod.weight.copy_(quantize_dequantize_uint4_g32(mod.weight))
-            total_bytes += n_el // 2 + (n_el // 32) * 4
+            active_bytes += n_el // 2 + (n_el // 32) * 4
         else:
-            total_bytes += n_el * 2
+            active_bytes += n_el * 2
+    total_bytes = embed_bytes + active_bytes
     print(
-        f"Quantized affine_q4_q8_g32 in {time.time() - tq:.2f}s -> {counts}, "
-        f"backbone_est={total_bytes / (1024**3):.3f} GiB",
+        f"Quantized {args.recipe} in {time.time() - tq:.2f}s -> {counts}, "
+        f"active_backbone={active_bytes / (1024**3):.3f} GiB, with_embed={total_bytes / (1024**3):.3f} GiB",
         flush=True,
     )
 
@@ -265,8 +305,9 @@ def main() -> None:
         )
 
     summary = {
-        "recipe": "affine_q4_q8_g32",
+        "recipe": args.recipe,
         "counts": counts,
+        "active_backbone_est_gib": round(active_bytes / (1024**3), 3),
         "backbone_est_gib": round(total_bytes / (1024**3), 3),
         "probe": {"sep": sep, "drift_raw": drift_raw, "drift_yfr": drift_yfr},
         "dev_matches": f"{sum(r['match'] for r in records)}/{len(records)}",
