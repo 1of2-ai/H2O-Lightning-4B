@@ -20,10 +20,19 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
 
     // QuantMatMul.metal
     public let gemmFP16MPP: MTLComputePipelineState
+    public let gemmFP16NarrowMPP: MTLComputePipelineState
     public let qmmInt8G32: MTLComputePipelineState
+    public let qmmInt8G32M32: MTLComputePipelineState
+    public let qmmInt8G32M16: MTLComputePipelineState
     public let qmmUInt4G32: MTLComputePipelineState
+    public let qmmUInt4G32M32: MTLComputePipelineState
+    public let qmmUInt4G32M16: MTLComputePipelineState
     public let qmmSwiGLUInt8G32: MTLComputePipelineState
+    public let qmmSwiGLUInt8G32M32: MTLComputePipelineState
+    public let qmmSwiGLUInt8G32M16: MTLComputePipelineState
     public let qmmSwiGLUUInt4G32: MTLComputePipelineState
+    public let qmmSwiGLUUInt4G32M32: MTLComputePipelineState
+    public let qmmSwiGLUUInt4G32M16: MTLComputePipelineState
     public let qmvInt8G32: MTLComputePipelineState
     public let qmvUInt4G32: MTLComputePipelineState
     public let qmvSwiGLUInt8G32: MTLComputePipelineState
@@ -71,10 +80,19 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         }
 
         self.gemmFP16MPP = try makePSO("gemm_fp16_mpp")
+        self.gemmFP16NarrowMPP = try makePSO("gemm_fp16_narrow_mpp")
         self.qmmInt8G32 = try makePSO("qmm_int8_g32")
+        self.qmmInt8G32M32 = try makePSO("qmm_int8_g32_m32")
+        self.qmmInt8G32M16 = try makePSO("qmm_int8_g32_m16")
         self.qmmUInt4G32 = try makePSO("qmm_uint4_g32")
+        self.qmmUInt4G32M32 = try makePSO("qmm_uint4_g32_m32")
+        self.qmmUInt4G32M16 = try makePSO("qmm_uint4_g32_m16")
         self.qmmSwiGLUInt8G32 = try makePSO("qmm_swiglu_int8_g32")
+        self.qmmSwiGLUInt8G32M32 = try makePSO("qmm_swiglu_int8_g32_m32")
+        self.qmmSwiGLUInt8G32M16 = try makePSO("qmm_swiglu_int8_g32_m16")
         self.qmmSwiGLUUInt4G32 = try makePSO("qmm_swiglu_uint4_g32")
+        self.qmmSwiGLUUInt4G32M32 = try makePSO("qmm_swiglu_uint4_g32_m32")
+        self.qmmSwiGLUUInt4G32M16 = try makePSO("qmm_swiglu_uint4_g32_m16")
         self.qmvInt8G32 = try makePSO("qmv_int8_g32")
         self.qmvUInt4G32 = try makePSO("qmv_uint4_g32")
         self.qmvSwiGLUInt8G32 = try makePSO("qmv_swiglu_int8_g32")
@@ -142,12 +160,13 @@ public struct GdnParams {
 public struct AttnParams {
     public var S: UInt32
     public var kvLen: UInt32
+    public var kvStride: UInt32
     public var cacheOffset: UInt32
     public var isBidirectional: UInt32
     public var lastTokenOnly: UInt32
     public var rmsEps: Float
-    public init(S: UInt32, kvLen: UInt32, cacheOffset: UInt32 = 0, isBidirectional: UInt32 = 1, lastTokenOnly: UInt32 = 0, rmsEps: Float = 1e-6) {
-        self.S = S; self.kvLen = kvLen; self.cacheOffset = cacheOffset
+    public init(S: UInt32, kvLen: UInt32, kvStride: UInt32, cacheOffset: UInt32 = 0, isBidirectional: UInt32 = 1, lastTokenOnly: UInt32 = 0, rmsEps: Float = 1e-6) {
+        self.S = S; self.kvLen = kvLen; self.kvStride = kvStride; self.cacheOffset = cacheOffset
         self.isBidirectional = isBidirectional; self.lastTokenOnly = lastTokenOnly; self.rmsEps = rmsEps
     }
 }

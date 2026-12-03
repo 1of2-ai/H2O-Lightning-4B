@@ -1,0 +1,62 @@
+{
+  "gate": "M-G1",
+  "backend": "metal",
+  "image": "dev_checkout_ui.png",
+  "all_passed": true,
+  "buckets": {
+    "s448": {
+      "num_patches": 784,
+      "num_tokens": 196,
+      "flat_cos": 0.9999908804893494,
+      "worst_row_cos": 0.9998176693916321,
+      "max_abs_diff": 0.05616474151611328,
+      "passed": true
+    },
+    "l960x544": {
+      "num_patches": 2040,
+      "num_tokens": 510,
+      "flat_cos": 0.999987006187439,
+      "worst_row_cos": 0.997237503528595,
+      "max_abs_diff": 0.04975414276123047,
+      "passed": true
+    },
+    "p544x960": {
+      "num_patches": 2040,
+      "num_tokens": 510,
+      "flat_cos": 0.999984622001648,
+      "worst_row_cos": 0.9993175864219666,
+      "max_abs_diff": 0.08427309989929199,
+      "passed": true
+    },
+    "s896": {
+      "num_patches": 3136,
+      "num_tokens": 784,
+      "flat_cos": 0.9999867677688599,
+      "worst_row_cos": 0.9985232353210449,
+      "max_abs_diff": 0.06807160377502441,
+      "passed": true
+    },
+    "l1280x736": {
+      "num_patches": 3680,
+      "num_tokens": 920,
+      "flat_cos": 0.999980092048645,
+      "worst_row_cos": 0.9994076490402222,
+      "max_abs_diff": 0.09451234340667725,
+      "passed": true
+    },
+    "p736x1280": {
+      "num_patches": 3680,
+      "num_tokens": 920,
+      "flat_cos": 0.9999842047691345,
+      "worst_row_cos": 0.9988358616828918,
+      "max_abs_diff": 0.08945322036743164,
+      "passed": true
+    }
+  },
+  "thresholds": {
+    "min_flat_cos": 0.9995,
+    "min_worst_row_cos": 0.995
+  },
+  "worst_image_cosine": 0.999980092048645,
+  "worst_row_cosine": 0.997237503528595
+}

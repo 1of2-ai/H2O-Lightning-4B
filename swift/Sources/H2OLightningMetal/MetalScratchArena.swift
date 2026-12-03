@@ -32,6 +32,7 @@ public final class MetalScratchArena: @unchecked Sendable {
     public private(set) var gdnGCum: MTLBuffer     // [S, 32] float
     public private(set) var gdnW: MTLBuffer        // [S, 4096] float
     public private(set) var gdnU: MTLBuffer        // [S, 4096] float
+    public private(set) var gdnQK: MTLBuffer       // [ceil(S/64), 32, 64, 64] float
     public private(set) var gdnCoreOut: MTLBuffer  // [S, 4096] float
     public private(set) var attnOut: MTLBuffer     // [S, 4096] half
     public private(set) var attnQ: MTLBuffer       // [S, 16, 256] half
@@ -84,6 +85,7 @@ public final class MetalScratchArena: @unchecked Sendable {
         self.gdnGCum = priv(S * 32 * 4)
         self.gdnW = priv(S * 4096 * 4)
         self.gdnU = priv(S * 4096 * 4)
+        self.gdnQK = priv(((S + 63) / 64) * 32 * 64 * 64 * 4)
         self.gdnCoreOut = priv(S * 4096 * 4)
         self.attnOut = priv(S * 4096 * 2)
         self.attnQ = priv(S * 16 * 256 * 2)
@@ -128,6 +130,7 @@ public final class MetalScratchArena: @unchecked Sendable {
         self.gdnGCum = priv(S * 32 * 4)
         self.gdnW = priv(S * 4096 * 4)
         self.gdnU = priv(S * 4096 * 4)
+        self.gdnQK = priv(((S + 63) / 64) * 32 * 64 * 64 * 4)
         self.gdnCoreOut = priv(S * 4096 * 4)
         self.attnOut = priv(S * 4096 * 2)
         self.attnQ = priv(S * 16 * 256 * 2)

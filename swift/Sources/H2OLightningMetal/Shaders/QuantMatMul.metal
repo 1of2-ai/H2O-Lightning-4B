@@ -31,7 +31,7 @@ struct GemmParams {
     uint M;
     uint N;
     uint K;
-    uint epilogueMode; // 0=fp32+bias, 1=fp32+bias+gelu_tanh, 2=resid+fp32+bias, 3=fp32+bias+gelu_exact, 4=fp16+bias, 5=fp32_nobias, 6=fp16_nobias
+    uint epilogueMode; // 0=fp32+bias, 1=fp16+bias+gelu_tanh, 2=resid+fp32+bias, 3=fp16+bias+gelu_exact, 4=fp16+bias, 5=fp32_nobias, 6=fp16_nobias
 };
 
 struct QmmParams {
@@ -62,9 +62,8 @@ kernel void gemm_fp16_mpp(
     const int n0 = (int)tgid.x * 64;
     if (m0 >= M || n0 >= N) return;
 
-    // Letting MPP own the K loop via dynamic_extent hits peak hardware pipelining (~25-30 TFLOPS on M4 Max!)
     constexpr auto desc = matmul2d_descriptor(
-        64, 64, static_cast<int>(dynamic_extent), false, true, false, matmul2d_descriptor::mode::multiply
+        64, 64, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply
     );
     matmul2d<desc, execution_simdgroups<4>> op;
 
@@ -87,11 +86,11 @@ kernel void gemm_fp16_mpp(
             float v = cT[i];
             if (mode <= 4) v += bias[n];
             if (mode == 1) {
-                out_fp32[m * N + n] = gelu_tanh(v);
+                out_fp16[m * N + n] = half(gelu_tanh(v));
             } else if (mode == 2) {
                 out_fp32[m * N + n] = resid[m * N + n] + v;
             } else if (mode == 3) {
-                out_fp32[m * N + n] = gelu_exact(v);
+                out_fp16[m * N + n] = half(gelu_exact(v));
             } else if (mode == 4 || mode == 6) {
                 out_fp16[m * N + n] = half(v);
             } else {
@@ -102,77 +101,36 @@ kernel void gemm_fp16_mpp(
 }
 
 // ============================================================================
-// 2. High-Throughput Quantized Int8 (group_size=32) MPP MatMul (`BM=64, BN=64, BK=64`!)
-//    Double-group BK=64 (2 groups of 32) cuts barriers in HALF & doubles FLOPs/barrier!
-//    Grid: (ceil(N/64), ceil(M/64), 1), threadgroup: (128, 1, 1) (4 SIMD-groups)
+// 1b. Narrow-N Dense FP16 MPP MatMul (`BM=16, BN=16`, 1 SIMD-group) for GDN a/b (N=64)!
+//     Grid: (ceil(N/16), ceil(M/16), 1), threadgroup: (32, 1, 1) -> saturates all 40 cores!
 // ============================================================================
-kernel void qmm_int8_g32(
+kernel void gemm_fp16_narrow_mpp(
     device half* A [[buffer(0)]],
-    const device int8_t* Wq [[buffer(1)]],
-    const device half* Scales [[buffer(2)]],
-    const device half* Resid [[buffer(3)]],
-    device half* Out [[buffer(4)]],
-    constant QmmParams& p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    device half* B [[buffer(1)]],
+    device half* Out [[buffer(2)]],
+    constant QmmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]])
 {
     const int M = (int)p.M;
     const int N = (int)p.N;
     const int K = (int)p.K;
-    const int nGroups = K >> 5;
-    const int m0 = (int)tgid.y * 64;
-    const int n0 = (int)tgid.x * 64;
+    const int m0 = (int)tgid.y * 16;
+    const int n0 = (int)tgid.x * 16;
     if (m0 >= M || n0 >= N) return;
 
     constexpr auto desc = matmul2d_descriptor(
-        64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+        16, 16, static_cast<int>(dynamic_extent), false, true, true, matmul2d_descriptor::mode::multiply
     );
-    matmul2d<desc, execution_simdgroups<4>> op;
+    matmul2d<desc, execution_simdgroups<1>> op;
 
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M));
-    threadgroup half bTile[64 * 64]; // 8 KB
-    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tB(bTile, extents<int32_t, 64, 64>());
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(K, N));
 
     auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    }
+    auto sA = tA.slice(0, m0);
+    auto sB = tB.slice(0, n0);
+    op.run(sA, sB, cT);
 
-    // 128 threads cooperatively dequantize 64 rows x 64 cols = 4096 weights (32 per thread = 2 rows x 16 cols!)
-    // Map: colGroup = tid & 3 (0..3 -> colBase = 0,16,32,48), rowBase = tid >> 2 (0..31 -> handles rowBase and rowBase+32)
-    const int colL = (int)((tid & 3u) << 4);  // 0, 16, 32, 48
-    const int gSub = (colL >= 32) ? 1 : 0;    // which of the 2 groups of 32
-    const int r0 = (int)(tid >> 2);           // 0..31
-
-    for (int g = 0; g < nGroups; g += 2) {
-        const int k = g << 5;
-        #pragma clang loop unroll(full)
-        for (int pass = 0; pass < 2; ++pass) {
-            const int rowL = r0 + pass * 32;
-            const int rowG = n0 + rowL;
-            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(bTile + rowL * 64 + colL);
-            if (rowG < N) {
-                half sc = Scales[rowG * nGroups + g + gSub];
-                const device char4* src = reinterpret_cast<const device char4*>(Wq + rowG * K + k + colL);
-                dst[0] = half4(src[0]) * sc;
-                dst[1] = half4(src[1]) * sc;
-                dst[2] = half4(src[2]) * sc;
-                dst[3] = half4(src[3]) * sc;
-            } else {
-                dst[0] = half4(0.0h); dst[1] = half4(0.0h);
-                dst[2] = half4(0.0h); dst[3] = half4(0.0h);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        auto sA = tA.slice(k, m0);
-        op.run(sA, tB, cT);
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const bool addRes = (p.addResidual != 0);
     #pragma clang loop unroll(full)
     for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
         if (!cT.is_valid_element(i)) continue;
@@ -180,277 +138,349 @@ kernel void qmm_int8_g32(
         int n = n0 + (int)idx[0];
         int m = m0 + (int)idx[1];
         if (m < M && n < N) {
-            float v = cT[i];
-            if (addRes) v += float(Resid[m * N + n]);
-            Out[m * N + n] = half(v);
+            Out[m * N + n] = half(cT[i]);
         }
     }
 }
 
 // ============================================================================
-// 3. High-Throughput Quantized UInt4 (group_size=32) MPP MatMul (`BM=64, BN=64, BK=64`!)
+// 2. Adaptive Quantized Int8 (group_size=32) MPP MatMul (`BM in {64, 32, 16}, BN=64, BK=64`)
+//    Grid: (ceil(N/64), ceil(M/BM), 1), threadgroup: (128, 1, 1) (4 SIMD-groups)
 // ============================================================================
-kernel void qmm_uint4_g32(
-    device half* A [[buffer(0)]],
-    const device uint8_t* Wq [[buffer(1)]],
-    const device half2* ScaleMin [[buffer(2)]],
-    const device half* Resid [[buffer(3)]],
-    device half* Out [[buffer(4)]],
-    constant QmmParams& p [[buffer(5)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    const int M = (int)p.M;
-    const int N = (int)p.N;
-    const int K = (int)p.K;
-    const int nGroups = K >> 5;
-    const int K2 = K >> 1;
-    const int m0 = (int)tgid.y * 64;
-    const int n0 = (int)tgid.x * 64;
-    if (m0 >= M || n0 >= N) return;
-
-    constexpr auto desc = matmul2d_descriptor(
-        64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
-    );
-    matmul2d<desc, execution_simdgroups<4>> op;
-
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M));
-    threadgroup half bTile[64 * 64]; // 8 KB
-    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tB(bTile, extents<int32_t, 64, 64>());
-
-    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) cT[i] = 0.0f;
-    }
-
-    const int colL = (int)((tid & 3u) << 4); // 0, 16, 32, 48 -> 8 bytes = uint2 = 16 nibbles!
-    const int gSub = (colL >= 32) ? 1 : 0;
-    const int r0 = (int)(tid >> 2);
-
-    for (int g = 0; g < nGroups; g += 2) {
-        const int k = g << 5;
-        #pragma clang loop unroll(full)
-        for (int pass = 0; pass < 2; ++pass) {
-            const int rowL = r0 + pass * 32;
-            const int rowG = n0 + rowL;
-            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(bTile + rowL * 64 + colL);
-            if (rowG < N) {
-                half2 sm = ScaleMin[rowG * nGroups + g + gSub];
-                half sc = sm.x, mn = sm.y;
-                uint2 pk = *reinterpret_cast<const device uint2*>(Wq + rowG * K2 + ((k + colL) >> 1));
-                uint32_t p0 = pk.x, p1 = pk.y;
-                dst[0] = fma(half4(half(p0 & 0xFu), half((p0 >> 4) & 0xFu), half((p0 >> 8) & 0xFu), half((p0 >> 12) & 0xFu)), sc, mn);
-                dst[1] = fma(half4(half((p0 >> 16) & 0xFu), half((p0 >> 20) & 0xFu), half((p0 >> 24) & 0xFu), half((p0 >> 28) & 0xFu)), sc, mn);
-                dst[2] = fma(half4(half(p1 & 0xFu), half((p1 >> 4) & 0xFu), half((p1 >> 8) & 0xFu), half((p1 >> 12) & 0xFu)), sc, mn);
-                dst[3] = fma(half4(half((p1 >> 16) & 0xFu), half((p1 >> 20) & 0xFu), half((p1 >> 24) & 0xFu), half((p1 >> 28) & 0xFu)), sc, mn);
-            } else {
-                dst[0] = half4(0.0h); dst[1] = half4(0.0h);
-                dst[2] = half4(0.0h); dst[3] = half4(0.0h);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        auto sA = tA.slice(k, m0);
-        op.run(sA, tB, cT);
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    const bool addRes = (p.addResidual != 0);
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
-        if (!cT.is_valid_element(i)) continue;
-        auto idx = cT.get_multidimensional_index(i);
-        int n = n0 + (int)idx[0];
-        int m = m0 + (int)idx[1];
-        if (m < M && n < N) {
-            float v = cT[i];
-            if (addRes) v += float(Resid[m * N + n]);
-            Out[m * N + n] = half(v);
-        }
-    }
+#define DEFINE_QMM_INT8(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    const device int8_t* Wq [[buffer(1)]], \
+    const device half* Scales [[buffer(2)]], \
+    const device half* Resid [[buffer(3)]], \
+    device half* Out [[buffer(4)]], \
+    constant QmmParams& p [[buffer(5)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int nGroups = K >> 5; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    threadgroup half bTile[64 * 64]; \
+    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tB(bTile, extents<int32_t, 64, 64>()); \
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { \
+        if (cT.is_valid_element(i)) cT[i] = 0.0f; \
+    } \
+    const int colL = (int)((tid & 3u) << 4); \
+    const int gSub = (colL >= 32) ? 1 : 0; \
+    const int r0 = (int)(tid >> 2); \
+    for (int g = 0; g < nGroups; g += 2) { \
+        const int k = g << 5; \
+        _Pragma("clang loop unroll(full)") \
+        for (int pass = 0; pass < 2; ++pass) { \
+            const int rowL = r0 + pass * 32; \
+            const int rowG = n0 + rowL; \
+            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(bTile + rowL * 64 + colL); \
+            if (rowG < N) { \
+                half sc = Scales[rowG * nGroups + g + gSub]; \
+                const device char4* src = reinterpret_cast<const device char4*>(Wq + rowG * K + k + colL); \
+                dst[0] = half4(src[0]) * sc; \
+                dst[1] = half4(src[1]) * sc; \
+                dst[2] = half4(src[2]) * sc; \
+                dst[3] = half4(src[3]) * sc; \
+            } else { \
+                dst[0] = half4(0.0h); dst[1] = half4(0.0h); \
+                dst[2] = half4(0.0h); dst[3] = half4(0.0h); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        auto sA = tA.slice(k, m0); \
+        op.run(sA, tB, cT); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    const bool addRes = (p.addResidual != 0); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { \
+        if (!cT.is_valid_element(i)) continue; \
+        auto idx = cT.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            float v = cT[i]; \
+            if (addRes) v += float(Resid[m * N + n]); \
+            Out[m * N + n] = half(v); \
+        } \
+    } \
 }
 
+DEFINE_QMM_INT8(qmm_int8_g32,     64)
+DEFINE_QMM_INT8(qmm_int8_g32_m32, 32)
+DEFINE_QMM_INT8(qmm_int8_g32_m16, 16)
+
 // ============================================================================
-// 4. Fused SwiGLU MLP (`BM=64, BN=64, BK=64`, BOTH bGate & bUp loaded in ONE barrier!)
-//    Uses 16 KB shared mem (8 KB Gate + 8 KB Up) -> 4x fewer barriers than 32-tile!
+// 3. Adaptive Quantized UInt4 (group_size=32) MPP MatMul (`BM in {64, 32, 16}, BN=64, BK=64`)
 // ============================================================================
-kernel void qmm_swiglu_int8_g32(
-    device half* A [[buffer(0)]],
-    const device int8_t* Wg [[buffer(1)]],
-    const device half* Sg [[buffer(2)]],
-    const device int8_t* Wu [[buffer(3)]],
-    const device half* Su [[buffer(4)]],
-    device half* Out [[buffer(5)]],
-    constant QmmParams& p [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    const int M = (int)p.M;
-    const int N = (int)p.N;
-    const int K = (int)p.K;
-    const int nGroups = K >> 5;
-    const int m0 = (int)tgid.y * 64;
-    const int n0 = (int)tgid.x * 64;
-    if (m0 >= M || n0 >= N) return;
-
-    constexpr auto desc = matmul2d_descriptor(
-        64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
-    );
-    matmul2d<desc, execution_simdgroups<4>> op;
-
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M));
-    threadgroup half bGate[64 * 64]; // 8 KB
-    threadgroup half bUp[64 * 64];   // 8 KB
-    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBg(bGate, extents<int32_t, 64, 64>());
-    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBu(bUp, extents<int32_t, 64, 64>());
-
-    auto cGate = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBg), float>();
-    auto cUp   = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBu), float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) {
-        if (cGate.is_valid_element(i)) { cGate[i] = 0.0f; cUp[i] = 0.0f; }
-    }
-
-    const int colL = (int)((tid & 3u) << 4);
-    const int gSub = (colL >= 32) ? 1 : 0;
-    const int r0 = (int)(tid >> 2);
-
-    for (int g = 0; g < nGroups; g += 2) {
-        const int k = g << 5;
-        #pragma clang loop unroll(full)
-        for (int pass = 0; pass < 2; ++pass) {
-            const int rowL = r0 + pass * 32;
-            const int rowG = n0 + rowL;
-            threadgroup half4* dg = reinterpret_cast<threadgroup half4*>(bGate + rowL * 64 + colL);
-            threadgroup half4* du = reinterpret_cast<threadgroup half4*>(bUp   + rowL * 64 + colL);
-            if (rowG < N) {
-                half scg = Sg[rowG * nGroups + g + gSub];
-                half scu = Su[rowG * nGroups + g + gSub];
-                const device char4* sg = reinterpret_cast<const device char4*>(Wg + rowG * K + k + colL);
-                const device char4* su = reinterpret_cast<const device char4*>(Wu + rowG * K + k + colL);
-                dg[0] = half4(sg[0]) * scg; dg[1] = half4(sg[1]) * scg;
-                dg[2] = half4(sg[2]) * scg; dg[3] = half4(sg[3]) * scg;
-                du[0] = half4(su[0]) * scu; du[1] = half4(su[1]) * scu;
-                du[2] = half4(su[2]) * scu; du[3] = half4(su[3]) * scu;
-            } else {
-                dg[0] = half4(0.0h); dg[1] = half4(0.0h); dg[2] = half4(0.0h); dg[3] = half4(0.0h);
-                du[0] = half4(0.0h); du[1] = half4(0.0h); du[2] = half4(0.0h); du[3] = half4(0.0h);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto sA = tA.slice(k, m0);
-        op.run(sA, tBg, cGate);
-        op.run(sA, tBu, cUp);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) {
-        if (!cGate.is_valid_element(i)) continue;
-        auto idx = cGate.get_multidimensional_index(i);
-        int n = n0 + (int)idx[0];
-        int m = m0 + (int)idx[1];
-        if (m < M && n < N) {
-            Out[m * N + n] = half(silu_f(cGate[i]) * cUp[i]);
-        }
-    }
+#define DEFINE_QMM_UINT4(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    const device uint8_t* Wq [[buffer(1)]], \
+    const device half2* ScaleMin [[buffer(2)]], \
+    const device half* Resid [[buffer(3)]], \
+    device half* Out [[buffer(4)]], \
+    constant QmmParams& p [[buffer(5)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int nGroups = K >> 5; \
+    const int K2 = K >> 1; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    threadgroup half bTile[64 * 64]; \
+    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tB(bTile, extents<int32_t, 64, 64>()); \
+    auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { \
+        if (cT.is_valid_element(i)) cT[i] = 0.0f; \
+    } \
+    const int colL = (int)((tid & 3u) << 4); \
+    const int gSub = (colL >= 32) ? 1 : 0; \
+    const int r0 = (int)(tid >> 2); \
+    for (int g = 0; g < nGroups; g += 2) { \
+        const int k = g << 5; \
+        _Pragma("clang loop unroll(full)") \
+        for (int pass = 0; pass < 2; ++pass) { \
+            const int rowL = r0 + pass * 32; \
+            const int rowG = n0 + rowL; \
+            threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(bTile + rowL * 64 + colL); \
+            if (rowG < N) { \
+                half2 sm = ScaleMin[rowG * nGroups + g + gSub]; \
+                half sc = sm.x, mn = sm.y; \
+                uint2 pk = *reinterpret_cast<const device uint2*>(Wq + rowG * K2 + ((k + colL) >> 1)); \
+                uint32_t p0 = pk.x, p1 = pk.y; \
+                dst[0] = fma(half4(half(p0 & 0xFu), half((p0 >> 4) & 0xFu), half((p0 >> 8) & 0xFu), half((p0 >> 12) & 0xFu)), sc, mn); \
+                dst[1] = fma(half4(half((p0 >> 16) & 0xFu), half((p0 >> 20) & 0xFu), half((p0 >> 24) & 0xFu), half((p0 >> 28) & 0xFu)), sc, mn); \
+                dst[2] = fma(half4(half(p1 & 0xFu), half((p1 >> 4) & 0xFu), half((p1 >> 8) & 0xFu), half((p1 >> 12) & 0xFu)), sc, mn); \
+                dst[3] = fma(half4(half((p1 >> 16) & 0xFu), half((p1 >> 20) & 0xFu), half((p1 >> 24) & 0xFu), half((p1 >> 28) & 0xFu)), sc, mn); \
+            } else { \
+                dst[0] = half4(0.0h); dst[1] = half4(0.0h); \
+                dst[2] = half4(0.0h); dst[3] = half4(0.0h); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        auto sA = tA.slice(k, m0); \
+        op.run(sA, tB, cT); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    const bool addRes = (p.addResidual != 0); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { \
+        if (!cT.is_valid_element(i)) continue; \
+        auto idx = cT.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            float v = cT[i]; \
+            if (addRes) v += float(Resid[m * N + n]); \
+            Out[m * N + n] = half(v); \
+        } \
+    } \
 }
 
-kernel void qmm_swiglu_uint4_g32(
-    device half* A [[buffer(0)]],
-    const device uint8_t* Wg [[buffer(1)]],
-    const device half2* Sg [[buffer(2)]],
-    const device uint8_t* Wu [[buffer(3)]],
-    const device half2* Su [[buffer(4)]],
-    device half* Out [[buffer(5)]],
-    constant QmmParams& p [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
-{
-    const int M = (int)p.M;
-    const int N = (int)p.N;
-    const int K = (int)p.K;
-    const int nGroups = K >> 5;
-    const int K2 = K >> 1;
-    const int m0 = (int)tgid.y * 64;
-    const int n0 = (int)tgid.x * 64;
-    if (m0 >= M || n0 >= N) return;
-
-    constexpr auto desc = matmul2d_descriptor(
-        64, 64, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
-    );
-    matmul2d<desc, execution_simdgroups<4>> op;
-
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M));
-    threadgroup half bGate[64 * 64]; // 8 KB
-    threadgroup half bUp[64 * 64];   // 8 KB
-    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBg(bGate, extents<int32_t, 64, 64>());
-    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBu(bUp, extents<int32_t, 64, 64>());
-
-    auto cGate = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBg), float>();
-    auto cUp   = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBu), float>();
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) {
-        if (cGate.is_valid_element(i)) { cGate[i] = 0.0f; cUp[i] = 0.0f; }
-    }
-
-    const int colL = (int)((tid & 3u) << 4);
-    const int gSub = (colL >= 32) ? 1 : 0;
-    const int r0 = (int)(tid >> 2);
-
-    for (int g = 0; g < nGroups; g += 2) {
-        const int k = g << 5;
-        #pragma clang loop unroll(full)
-        for (int pass = 0; pass < 2; ++pass) {
-            const int rowL = r0 + pass * 32;
-            const int rowG = n0 + rowL;
-            threadgroup half4* dg = reinterpret_cast<threadgroup half4*>(bGate + rowL * 64 + colL);
-            threadgroup half4* du = reinterpret_cast<threadgroup half4*>(bUp   + rowL * 64 + colL);
-            if (rowG < N) {
-                half2 smg = Sg[rowG * nGroups + g + gSub];
-                half2 smu = Su[rowG * nGroups + g + gSub];
-                uint2 pkg = *reinterpret_cast<const device uint2*>(Wg + rowG * K2 + ((k + colL) >> 1));
-                uint2 pku = *reinterpret_cast<const device uint2*>(Wu + rowG * K2 + ((k + colL) >> 1));
-                uint32_t g0 = pkg.x, g1 = pkg.y;
-                uint32_t u0 = pku.x, u1 = pku.y;
-                dg[0] = fma(half4(half(g0 & 0xFu), half((g0 >> 4) & 0xFu), half((g0 >> 8) & 0xFu), half((g0 >> 12) & 0xFu)), smg.x, smg.y);
-                dg[1] = fma(half4(half((g0 >> 16) & 0xFu), half((g0 >> 20) & 0xFu), half((g0 >> 24) & 0xFu), half((g0 >> 28) & 0xFu)), smg.x, smg.y);
-                dg[2] = fma(half4(half(g1 & 0xFu), half((g1 >> 4) & 0xFu), half((g1 >> 8) & 0xFu), half((g1 >> 12) & 0xFu)), smg.x, smg.y);
-                dg[3] = fma(half4(half((g1 >> 16) & 0xFu), half((g1 >> 20) & 0xFu), half((g1 >> 24) & 0xFu), half((g1 >> 28) & 0xFu)), smg.x, smg.y);
-                du[0] = fma(half4(half(u0 & 0xFu), half((u0 >> 4) & 0xFu), half((u0 >> 8) & 0xFu), half((u0 >> 12) & 0xFu)), smu.x, smu.y);
-                du[1] = fma(half4(half((u0 >> 16) & 0xFu), half((u0 >> 20) & 0xFu), half((u0 >> 24) & 0xFu), half((u0 >> 28) & 0xFu)), smu.x, smu.y);
-                du[2] = fma(half4(half(u1 & 0xFu), half((u1 >> 4) & 0xFu), half((u1 >> 8) & 0xFu), half((u1 >> 12) & 0xFu)), smu.x, smu.y);
-                du[3] = fma(half4(half((u1 >> 16) & 0xFu), half((u1 >> 20) & 0xFu), half((u1 >> 24) & 0xFu), half((u1 >> 28) & 0xFu)), smu.x, smu.y);
-            } else {
-                dg[0] = half4(0.0h); dg[1] = half4(0.0h); dg[2] = half4(0.0h); dg[3] = half4(0.0h);
-                du[0] = half4(0.0h); du[1] = half4(0.0h); du[2] = half4(0.0h); du[3] = half4(0.0h);
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        auto sA = tA.slice(k, m0);
-        op.run(sA, tBg, cGate);
-        op.run(sA, tBu, cUp);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-
-    #pragma clang loop unroll(full)
-    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) {
-        if (!cGate.is_valid_element(i)) continue;
-        auto idx = cGate.get_multidimensional_index(i);
-        int n = n0 + (int)idx[0];
-        int m = m0 + (int)idx[1];
-        if (m < M && n < N) {
-            Out[m * N + n] = half(silu_f(cGate[i]) * cUp[i]);
-        }
-    }
-}
+DEFINE_QMM_UINT4(qmm_uint4_g32,     64)
+DEFINE_QMM_UINT4(qmm_uint4_g32_m32, 32)
+DEFINE_QMM_UINT4(qmm_uint4_g32_m16, 16)
 
 // ============================================================================
-// 5. Bandwidth-Saturated Vectorized Decode GEMV (`M = 1..8`, >420 GB/s on M4 Max!)
+// 4. Adaptive Fused SwiGLU MLP (`BM in {64, 32, 16}, BN=64, BK=64`)
+//    BOTH bGate & bUp loaded in ONE barrier!
+// ============================================================================
+#define DEFINE_QMM_SWIGLU_INT8(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    const device int8_t* Wg [[buffer(1)]], \
+    const device half* Sg [[buffer(2)]], \
+    const device int8_t* Wu [[buffer(3)]], \
+    const device half* Su [[buffer(4)]], \
+    device half* Out [[buffer(5)]], \
+    constant QmmParams& p [[buffer(6)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int nGroups = K >> 5; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    threadgroup half bGate[64 * 64]; \
+    threadgroup half bUp[64 * 64]; \
+    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBg(bGate, extents<int32_t, 64, 64>()); \
+    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBu(bUp, extents<int32_t, 64, 64>()); \
+    auto cGate = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBg), float>(); \
+    auto cUp   = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBu), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+        if (cGate.is_valid_element(i)) { cGate[i] = 0.0f; cUp[i] = 0.0f; } \
+    } \
+    const int colL = (int)((tid & 3u) << 4); \
+    const int gSub = (colL >= 32) ? 1 : 0; \
+    const int r0 = (int)(tid >> 2); \
+    for (int g = 0; g < nGroups; g += 2) { \
+        const int k = g << 5; \
+        _Pragma("clang loop unroll(full)") \
+        for (int pass = 0; pass < 2; ++pass) { \
+            const int rowL = r0 + pass * 32; \
+            const int rowG = n0 + rowL; \
+            threadgroup half4* dg = reinterpret_cast<threadgroup half4*>(bGate + rowL * 64 + colL); \
+            threadgroup half4* du = reinterpret_cast<threadgroup half4*>(bUp   + rowL * 64 + colL); \
+            if (rowG < N) { \
+                half scg = Sg[rowG * nGroups + g + gSub]; \
+                half scu = Su[rowG * nGroups + g + gSub]; \
+                const device char4* sg = reinterpret_cast<const device char4*>(Wg + rowG * K + k + colL); \
+                const device char4* su = reinterpret_cast<const device char4*>(Wu + rowG * K + k + colL); \
+                dg[0] = half4(sg[0]) * scg; dg[1] = half4(sg[1]) * scg; \
+                dg[2] = half4(sg[2]) * scg; dg[3] = half4(sg[3]) * scg; \
+                du[0] = half4(su[0]) * scu; du[1] = half4(su[1]) * scu; \
+                du[2] = half4(su[2]) * scu; du[3] = half4(su[3]) * scu; \
+            } else { \
+                dg[0] = half4(0.0h); dg[1] = half4(0.0h); dg[2] = half4(0.0h); dg[3] = half4(0.0h); \
+                du[0] = half4(0.0h); du[1] = half4(0.0h); du[2] = half4(0.0h); du[3] = half4(0.0h); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        auto sA = tA.slice(k, m0); \
+        op.run(sA, tBg, cGate); \
+        op.run(sA, tBu, cUp); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+        if (!cGate.is_valid_element(i)) continue; \
+        auto idx = cGate.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            Out[m * N + n] = half(silu_f(cGate[i]) * cUp[i]); \
+        } \
+    } \
+}
+
+DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32,     64)
+DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32_m32, 32)
+DEFINE_QMM_SWIGLU_INT8(qmm_swiglu_int8_g32_m16, 16)
+
+#define DEFINE_QMM_SWIGLU_UINT4(NAME, BM) \
+kernel void NAME( \
+    device half* A [[buffer(0)]], \
+    const device uint8_t* Wg [[buffer(1)]], \
+    const device half2* Sg [[buffer(2)]], \
+    const device uint8_t* Wu [[buffer(3)]], \
+    const device half2* Su [[buffer(4)]], \
+    device half* Out [[buffer(5)]], \
+    constant QmmParams& p [[buffer(6)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint tid [[thread_index_in_threadgroup]]) \
+{ \
+    const int M = (int)p.M; \
+    const int N = (int)p.N; \
+    const int K = (int)p.K; \
+    const int nGroups = K >> 5; \
+    const int K2 = K >> 1; \
+    const int m0 = (int)tgid.y * BM; \
+    const int n0 = (int)tgid.x * 64; \
+    if (m0 >= M || n0 >= N) return; \
+    constexpr auto desc = matmul2d_descriptor( \
+        BM, 64, 64, false, true, true, matmul2d_descriptor::mode::multiply_accumulate \
+    ); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
+    threadgroup half bGate[64 * 64]; \
+    threadgroup half bUp[64 * 64]; \
+    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBg(bGate, extents<int32_t, 64, 64>()); \
+    tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBu(bUp, extents<int32_t, 64, 64>()); \
+    auto cGate = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBg), float>(); \
+    auto cUp   = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBu), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+        if (cGate.is_valid_element(i)) { cGate[i] = 0.0f; cUp[i] = 0.0f; } \
+    } \
+    const int colL = (int)((tid & 3u) << 4); \
+    const int gSub = (colL >= 32) ? 1 : 0; \
+    const int r0 = (int)(tid >> 2); \
+    for (int g = 0; g < nGroups; g += 2) { \
+        const int k = g << 5; \
+        _Pragma("clang loop unroll(full)") \
+        for (int pass = 0; pass < 2; ++pass) { \
+            const int rowL = r0 + pass * 32; \
+            const int rowG = n0 + rowL; \
+            threadgroup half4* dg = reinterpret_cast<threadgroup half4*>(bGate + rowL * 64 + colL); \
+            threadgroup half4* du = reinterpret_cast<threadgroup half4*>(bUp   + rowL * 64 + colL); \
+            if (rowG < N) { \
+                half2 smg = Sg[rowG * nGroups + g + gSub]; \
+                half2 smu = Su[rowG * nGroups + g + gSub]; \
+                uint2 pkg = *reinterpret_cast<const device uint2*>(Wg + rowG * K2 + ((k + colL) >> 1)); \
+                uint2 pku = *reinterpret_cast<const device uint2*>(Wu + rowG * K2 + ((k + colL) >> 1)); \
+                uint32_t g0 = pkg.x, g1 = pkg.y; \
+                uint32_t u0 = pku.x, u1 = pku.y; \
+                dg[0] = fma(half4(half(g0 & 0xFu), half((g0 >> 4) & 0xFu), half((g0 >> 8) & 0xFu), half((g0 >> 12) & 0xFu)), smg.x, smg.y); \
+                dg[1] = fma(half4(half((g0 >> 16) & 0xFu), half((g0 >> 20) & 0xFu), half((g0 >> 24) & 0xFu), half((g0 >> 28) & 0xFu)), smg.x, smg.y); \
+                dg[2] = fma(half4(half(g1 & 0xFu), half((g1 >> 4) & 0xFu), half((g1 >> 8) & 0xFu), half((g1 >> 12) & 0xFu)), smg.x, smg.y); \
+                dg[3] = fma(half4(half((g1 >> 16) & 0xFu), half((g1 >> 20) & 0xFu), half((g1 >> 24) & 0xFu), half((g1 >> 28) & 0xFu)), smg.x, smg.y); \
+                du[0] = fma(half4(half(u0 & 0xFu), half((u0 >> 4) & 0xFu), half((u0 >> 8) & 0xFu), half((u0 >> 12) & 0xFu)), smu.x, smu.y); \
+                du[1] = fma(half4(half((u0 >> 16) & 0xFu), half((u0 >> 20) & 0xFu), half((u0 >> 24) & 0xFu), half((u0 >> 28) & 0xFu)), smu.x, smu.y); \
+                du[2] = fma(half4(half(u1 & 0xFu), half((u1 >> 4) & 0xFu), half((u1 >> 8) & 0xFu), half((u1 >> 12) & 0xFu)), smu.x, smu.y); \
+                du[3] = fma(half4(half((u1 >> 16) & 0xFu), half((u1 >> 20) & 0xFu), half((u1 >> 24) & 0xFu), half((u1 >> 28) & 0xFu)), smu.x, smu.y); \
+            } else { \
+                dg[0] = half4(0.0h); dg[1] = half4(0.0h); dg[2] = half4(0.0h); dg[3] = half4(0.0h); \
+                du[0] = half4(0.0h); du[1] = half4(0.0h); du[2] = half4(0.0h); du[3] = half4(0.0h); \
+            } \
+        } \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        auto sA = tA.slice(k, m0); \
+        op.run(sA, tBg, cGate); \
+        op.run(sA, tBu, cUp); \
+        threadgroup_barrier(mem_flags::mem_threadgroup); \
+    } \
+    _Pragma("clang loop unroll(full)") \
+    for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
+        if (!cGate.is_valid_element(i)) continue; \
+        auto idx = cGate.get_multidimensional_index(i); \
+        int n = n0 + (int)idx[0]; \
+        int m = m0 + (int)idx[1]; \
+        if (m < M && n < N) { \
+            Out[m * N + n] = half(silu_f(cGate[i]) * cUp[i]); \
+        } \
+    } \
+}
+
+DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32,     64)
+DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32_m32, 32)
+DEFINE_QMM_SWIGLU_UINT4(qmm_swiglu_uint4_g32_m16, 16)
+
+// ============================================================================
+// 5. Bandwidth-Saturated Vectorized Decode GEMV (`M = 1..4`, ~480 GB/s on M4 Max!)
 //    Each SIMD-group (32 lanes) processes 2 output rows & 8 groups (256 weights) per iteration!
-//    4 lanes per group of 32 -> each lane loads 8 weights (char4x2 or uint32) + 8 half x!
 //    Grid: (ceil(N/8), M, 1), threadgroup: (128, 1, 1) (4 SIMD-groups x 2 rows = 8 rows/TG)
 // ============================================================================
 kernel void qmv_int8_g32(
@@ -471,7 +501,6 @@ kernel void qmv_int8_g32(
 
     const uint K = p.K;
     const uint nGroups = K >> 5;
-    // 4 lanes per group of 32 -> 8 groups per SIMD iteration (lane >> 2 in 0..7, (lane & 3)*8 in {0,8,16,24})
     const uint gOff = lane >> 2;
     const uint cOff = (lane & 3u) << 3;
 

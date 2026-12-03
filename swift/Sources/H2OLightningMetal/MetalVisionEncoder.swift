@@ -340,20 +340,18 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             encodeGemm(A: attnOutFP16, wOff: blk.projW, bOff: blk.projB, resid: xFP32,
                        out32: xFP32, out16: normedFP16, M: N, Ndim: 1024, K: 1024, mode: 2)
 
-            // MLP sub-block (tanh GELU!)
+            // MLP sub-block (fused tanh GELU directly to FP16 — zero cast pass!)
             encodeLN(wOff: blk.norm2W, bOff: blk.norm2B)
             encodeGemm(A: normedFP16, wOff: blk.fc1W, bOff: blk.fc1B, resid: xFP32,
                        out32: mlpFP32, out16: mlpFP16, M: N, Ndim: 4096, K: 1024, mode: 1)
-            encodeCast32to16(src: mlpFP32, dst: mlpFP16, count: N * 4096)
             encodeGemm(A: mlpFP16, wOff: blk.fc2W, bOff: blk.fc2B, resid: xFP32,
                        out32: xFP32, out16: normedFP16, M: N, Ndim: 1024, K: 4096, mode: 2)
         }
 
-        // 4. Spatial Merger: LN(dim=1024) -> view as [T=N/4, 4096] -> fc1 (erf GELU!) -> fc2 -> outBuf [T, 2560] half
+        // 4. Spatial Merger: LN(dim=1024) -> view as [T=N/4, 4096] -> fc1 (direct FP16 erf GELU!) -> fc2 -> outBuf [T, 2560] half
         encodeLN(wOff: mergerNormW, bOff: mergerNormB)
         encodeGemm(A: normedFP16, wOff: mergerFc1W, bOff: mergerFc1B, resid: xFP32,
                    out32: mlpFP32, out16: mlpFP16, M: T, Ndim: 4096, K: 4096, mode: 3)
-        encodeCast32to16(src: mlpFP32, dst: mlpFP16, count: T * 4096)
         encodeGemm(A: mlpFP16, wOff: mergerFc2W, bOff: mergerFc2B, resid: xFP32,
                    out32: mlpFP32, out16: outBuf, M: T, Ndim: 2560, K: 4096, mode: 4)
 

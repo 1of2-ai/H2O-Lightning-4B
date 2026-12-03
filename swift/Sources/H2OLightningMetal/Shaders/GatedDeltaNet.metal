@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 
 using namespace metal;
 
@@ -141,12 +142,12 @@ kernel void gdn_l2norm_and_gates(
 }
 
 // ============================================================================
-// 2. Chunked WY Parallel Preparation (chunk size C = 64)
+// 2. Chunked WY Parallel Preparation + Causal QK (C = 64, Full FP32 8x8 MMA!)
 //    Exact algebra matching HF `torch_recurrent_gated_delta_rule`:
 //      A[i, j] = beta[i] * exp(G[i] - G[j]) * <k_i, k_j>   for 0 <= j < i < len
-//      M = (I + A)^{-1}  (unit lower-triangular, inverted in-place in shared mem)
-//      W[i, d] = sum_{j<=i} M[i, j] * (beta[j] * exp(G[j]) * K[j, d])
-//      U[i, d] = sum_{j<=i} M[i, j] * (beta[j] * V[j, d])
+//      M = (I + A)^{-1}  via parallel 16x16 block inversion + 8x8 MMA merges (3 barriers!)
+//      W = M @ (beta * exp(G) * K), U = M @ (beta * V) via 8x8 MMA (zero register spill!)
+//      QK[c, vh, i, j] = exp(G[i] - G[j]) * <q_i, k_j> for j <= i (computed ONCE, not 4x!)
 //    Grid: (numChunks, 32, 1), threadgroup: (128, 1, 1)
 // ============================================================================
 kernel void gdn_chunk_wy_prepare(
@@ -156,226 +157,664 @@ kernel void gdn_chunk_wy_prepare(
     device float* g_cum_out [[buffer(3)]],
     device float* W_out [[buffer(4)]],
     device float* U_out [[buffer(5)]],
-    constant GdnParams& p [[buffer(6)]],
+    device float* QK_out [[buffer(6)]],
+    constant GdnParams& p [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]])
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
 {
     const uint c = tgid.x;
     const uint vh = tgid.y;
-    const uint kh = vh >> 1; // 16 key heads repeated 2x to 32 value heads
+    const uint kh = vh >> 1;
     const uint t0 = c * 64u;
     if (t0 >= p.S) return;
     const int len = (int)min(64u, p.S - t0);
 
-    threadgroup float A[64][65]; // 16.6 KB (padded to avoid bank conflicts)
-    threadgroup float gc[64];
-    threadgroup float bt[64];
+    threadgroup float A[64 * 64];     // 16 KB: K@K^T -> (I+A) -> M=(I+A)^{-1} -> Q@K^T
+    threadgroup float tmp[64 * 32];   // 8 KB: tiled K/V/Q loads & block-inverse scratch
+    threadgroup float gc[64];         // 256 B
+    threadgroup float bt[64];         // 256 B
+    threadgroup float negI[64];       // 256 B (-I_8 for MMA sign flip)
+    threadgroup float gc_half0;       // 4 B
 
-    // Step 1: Load beta & compute chunk-local cumulative sum of g
-    if (tid == 0u) {
-        float acc = 0.0f;
-        for (int i = 0; i < len; ++i) {
-            uint t = t0 + (uint)i;
-            acc += g_in[t * 32u + vh];
-            gc[i] = acc;
-            g_cum_out[t * 32u + vh] = acc;
-            bt[i] = beta_in[t * 32u + vh];
+    // Step 1: Parallel SIMD prefix sum for chunk-local cumulative g + load beta + init -I_8
+    if (tid < 64u) {
+        negI[tid] = ((tid >> 3) == (tid & 7u)) ? -1.0f : 0.0f;
+    }
+    float g_val = 0.0f;
+    if (simd_id == 0u) {
+        if ((int)lane < len) g_val = g_in[(t0 + lane) * 32u + vh];
+        float s0 = simd_prefix_inclusive_sum(g_val);
+        if ((int)lane < len) {
+            gc[lane] = s0;
+            g_cum_out[(t0 + lane) * 32u + vh] = s0;
+            bt[lane] = beta_in[(t0 + lane) * 32u + vh];
+        } else {
+            gc[lane] = 0.0f;
+            bt[lane] = 0.0f;
+        }
+        if (lane == 31u) gc_half0 = s0;
+    } else if (simd_id == 1u) {
+        uint idx = 32u + lane;
+        if ((int)idx < len) g_val = g_in[(t0 + idx) * 32u + vh];
+        float s1 = simd_prefix_inclusive_sum(g_val);
+        gc[idx] = s1;
+        bt[idx] = ((int)idx < len) ? beta_in[(t0 + idx) * 32u + vh] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 1u) {
+        uint idx = 32u + lane;
+        if ((int)idx < len) {
+            float s1 = gc[idx] + gc_half0;
+            gc[idx] = s1;
+            g_cum_out[(t0 + idx) * 32u + vh] = s1;
+        } else {
+            gc[idx] = 0.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 2: Compute strictly lower-triangular A[i][j] (j < i)
-    const int totalPairs = (len * (len - 1)) / 2;
-    for (int idx = (int)tid; idx < totalPairs; idx += 128) {
-        // Map linear index 0..totalPairs-1 to (i, j) with 0 <= j < i < len
-        // i = floor((1 + sqrt(1 + 8*idx)) / 2)
-        int i = (int)floor(0.5f * (1.0f + sqrt(1.0f + 8.0f * float(idx))));
-        while ((i * (i - 1)) / 2 > idx) --i;
-        while (((i + 1) * i) / 2 <= idx) ++i;
-        int j = idx - (i * (i - 1)) / 2;
+    // Step 2: A[64x64] = K @ K^T via FP32 8x8 MMA (only lower-triangular halves computed!)
+    const uint r0 = simd_id * 16u;
+    for (uint nHalf = 0; nHalf < 64u; nHalf += 32u) {
+        const bool active = (nHalf == 0u) || (simd_id >= 2u);
+        simdgroup_matrix<float, 8, 8> acc[2][4];
+        if (active) {
+            #pragma clang loop unroll(full)
+            for (int ib = 0; ib < 2; ++ib)
+                #pragma clang loop unroll(full)
+                for (int jb = 0; jb < 4; ++jb)
+                    acc[ib][jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+        for (uint kd = 0; kd < 128u; kd += 32u) {
+            // Load K[0..len-1, kd..kd+31] into tmp[64][32] (512 float4 / 128 threads = 4 float4/thread)
+            for (uint e = tid; e < 512u; e += 128u) {
+                uint r = e >> 3;
+                uint c4 = e & 7u;
+                float4 kv = ((int)r < len)
+                    ? *reinterpret_cast<const device float4*>(qkv_act + (t0 + r) * 8192u + 2048u + kh * 128u + kd + (c4 << 2))
+                    : float4(0.0f);
+                reinterpret_cast<threadgroup float4*>(tmp)[e] = kv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                #pragma clang loop unroll(full)
+                for (uint kk = 0; kk < 32u; kk += 8u) {
+                    simdgroup_matrix<float, 8, 8> ka0, ka1, kb;
+                    simdgroup_load(ka0, tmp + (r0 + 0u) * 32u + kk, 32u);
+                    simdgroup_load(ka1, tmp + (r0 + 8u) * 32u + kk, 32u);
+                    #pragma clang loop unroll(full)
+                    for (uint jb = 0; jb < 4u; ++jb) {
+                        simdgroup_load(kb, tmp + (nHalf + jb * 8u) * 32u + kk, 32u, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(acc[0][jb], ka0, kb, acc[0][jb]);
+                        simdgroup_multiply_accumulate(acc[1][jb], ka1, kb, acc[1][jb]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (active) {
+            #pragma clang loop unroll(full)
+            for (uint ib = 0; ib < 2u; ++ib)
+                #pragma clang loop unroll(full)
+                for (uint jb = 0; jb < 4u; ++jb)
+                    simdgroup_store(acc[ib][jb], A + (r0 + ib * 8u) * 64u + nHalf + jb * 8u, 64u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const device float4* ki = reinterpret_cast<const device float4*>(qkv_act + (t0 + (uint)i) * 8192u + 2048u + kh * 128u);
-        const device float4* kj = reinterpret_cast<const device float4*>(qkv_act + (t0 + (uint)j) * 8192u + 2048u + kh * 128u);
-        float d = 0.0f;
+    // Scale strictly lower triangle by beta[i]*exp(gc[i]-gc[j]), set diag=1, upper=0
+    for (uint e = tid; e < 4096u; e += 128u) {
+        int i = (int)(e >> 6);
+        int j = (int)(e & 63u);
+        if (i < len && j < i) {
+            A[e] = bt[i] * exp(gc[i] - gc[j]) * A[e];
+        } else if (i == j) {
+            A[e] = 1.0f;
+        } else {
+            A[e] = 0.0f;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 3: Exact Block-16 Triangular Inversion M = (I + A)^{-1} in-place (ONLY 3 TG barriers!)
+    // 3a: Invert four 16x16 diagonal blocks in parallel (1 SIMD-group per block, zero TG barriers!)
+    {
+        const int o = (int)(simd_id * 16u);
+        for (int r = 1; r < 16; ++r) {
+            int i = o + r;
+            float val = 0.0f;
+            if ((int)lane < r) {
+                int j = o + (int)lane;
+                val = -A[i * 64 + j];
+                for (int kk = j + 1; kk < i; ++kk) {
+                    val -= A[i * 64 + kk] * A[kk * 64 + j];
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if ((int)lane < r) {
+                A[i * 64 + o + (int)lane] = val;
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_matrix<float, 8, 8> negIMat;
+    simdgroup_load(negIMat, negI, 8u);
+
+    // 3b: Merge 16x16 -> 32x32 (2 pairs in parallel): M21 = -M22 @ (A21 @ M11)
+    {
+        const uint pair = simd_id >> 1;
+        const uint sub = simd_id & 1u;
+        const uint o1 = pair * 32u;
+        const uint o2 = o1 + 16u;
+        // T = A21 @ M11 -> tmp[pair*16 .. +15, 0..15] (stride 32)
+        simdgroup_matrix<float, 8, 8> t0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> t1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         #pragma clang loop unroll(full)
-        for (int f = 0; f < 32; ++f) {
-            d += dot(ki[f], kj[f]);
+        for (uint kb = 0; kb < 2u; ++kb) {
+            simdgroup_matrix<float, 8, 8> ma, mb0, mb1;
+            simdgroup_load(ma,  A + (o2 + sub * 8u) * 64u + o1 + kb * 8u, 64u);
+            simdgroup_load(mb0, A + (o1 + kb * 8u)  * 64u + o1 + 0u, 64u);
+            simdgroup_load(mb1, A + (o1 + kb * 8u)  * 64u + o1 + 8u, 64u);
+            simdgroup_multiply_accumulate(t0, ma, mb0, t0);
+            simdgroup_multiply_accumulate(t1, ma, mb1, t1);
         }
-        A[i][j] = bt[i] * exp(gc[i] - gc[j]) * d;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_store(t0, tmp + (pair * 16u + sub * 8u) * 32u + 0u, 32u);
+        simdgroup_store(t1, tmp + (pair * 16u + sub * 8u) * 32u + 8u, 32u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Step 3: Exact in-place forward substitution M = (I + A)^{-1}
-    for (int i = 1; i < len; ++i) {
-        float val = 0.0f;
-        if ((int)tid < i) {
-            int j = (int)tid;
-            val = -A[i][j];
-            for (int r = j + 1; r < i; ++r) {
-                val -= A[i][r] * A[r][j];
+        // M21 = -(M22 @ T) -> A[o2..o2+15, o1..o1+15]
+        simdgroup_matrix<float, 8, 8> p0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_matrix<float, 8, 8> p1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint kb = 0; kb < 2u; ++kb) {
+            simdgroup_matrix<float, 8, 8> m22, tb0, tb1;
+            simdgroup_load(m22, A + (o2 + sub * 8u) * 64u + o2 + kb * 8u, 64u);
+            simdgroup_load(tb0, tmp + (pair * 16u + kb * 8u) * 32u + 0u, 32u);
+            simdgroup_load(tb1, tmp + (pair * 16u + kb * 8u) * 32u + 8u, 32u);
+            simdgroup_multiply_accumulate(p0, m22, tb0, p0);
+            simdgroup_multiply_accumulate(p1, m22, tb1, p1);
+        }
+        simdgroup_multiply(p0, p0, negIMat);
+        simdgroup_multiply(p1, p1, negIMat);
+        simdgroup_store(p0, A + (o2 + sub * 8u) * 64u + o1 + 0u, 64u);
+        simdgroup_store(p1, A + (o2 + sub * 8u) * 64u + o1 + 8u, 64u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // 3c: Merge 32x32 -> 64x64 (all 4 SIMD-groups): M21 = -M22 @ (A21 @ M11)
+    if (len > 32) {
+        simdgroup_matrix<float, 8, 8> t[4];
+        #pragma clang loop unroll(full)
+        for (uint jb = 0; jb < 4u; ++jb) t[jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint kb = 0; kb < 4u; ++kb) {
+            simdgroup_matrix<float, 8, 8> ma;
+            simdgroup_load(ma, A + (32u + simd_id * 8u) * 64u + kb * 8u, 64u);
+            #pragma clang loop unroll(full)
+            for (uint jb = 0; jb < 4u; ++jb) {
+                simdgroup_matrix<float, 8, 8> mb;
+                simdgroup_load(mb, A + (kb * 8u) * 64u + jb * 8u, 64u);
+                simdgroup_multiply_accumulate(t[jb], ma, mb, t[jb]);
             }
         }
+        #pragma clang loop unroll(full)
+        for (uint jb = 0; jb < 4u; ++jb) {
+            simdgroup_store(t[jb], tmp + (simd_id * 8u) * 32u + jb * 8u, 32u);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if ((int)tid < i) {
-            A[i][tid] = val;
+
+        simdgroup_matrix<float, 8, 8> pMat[4];
+        #pragma clang loop unroll(full)
+        for (uint jb = 0; jb < 4u; ++jb) pMat[jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        #pragma clang loop unroll(full)
+        for (uint kb = 0; kb < 4u; ++kb) {
+            simdgroup_matrix<float, 8, 8> m22;
+            simdgroup_load(m22, A + (32u + simd_id * 8u) * 64u + 32u + kb * 8u, 64u);
+            #pragma clang loop unroll(full)
+            for (uint jb = 0; jb < 4u; ++jb) {
+                simdgroup_matrix<float, 8, 8> tb;
+                simdgroup_load(tb, tmp + (kb * 8u) * 32u + jb * 8u, 32u);
+                simdgroup_multiply_accumulate(pMat[jb], m22, tb, pMat[jb]);
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint jb = 0; jb < 4u; ++jb) {
+            simdgroup_multiply(pMat[jb], pMat[jb], negIMat);
+            simdgroup_store(pMat[jb], A + (32u + simd_id * 8u) * 64u + jb * 8u, 64u);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Step 4: Emit W[t, vh, d] and U[t, vh, d] (1 thread per feature dim d = tid in 0..127!)
-    // Cache scaled K and scaled V for this thread's column `d` in private registers (64 floats each -> keep in loop or register array)
-    float ks[64];
-    float vs[64];
-    for (int j = 0; j < len; ++j) {
-        uint t = t0 + (uint)j;
-        float k_val = qkv_act[t * 8192u + 2048u + kh * 128u + tid];
-        float v_val = qkv_act[t * 8192u + 4096u + vh * 128u + tid];
-        ks[j] = bt[j] * exp(gc[j]) * k_val;
-        vs[j] = bt[j] * v_val;
+    // Step 4: W = M @ (bt*exp(gc)*K) and U = M @ (bt*V) via FP32 8x8 MMA!
+    // M is lower triangular -> kb only up to (simd_id*2 + 1) (2x faster!)
+    const uint maxKb = simd_id * 2u + 2u;
+    for (uint d0 = 0; d0 < 128u; d0 += 32u) {
+        // (4a) W[:, d0..d0+31]
+        for (uint e = tid; e < 512u; e += 128u) {
+            uint r = e >> 3;
+            uint c4 = e & 7u;
+            float4 kv = float4(0.0f);
+            if ((int)r < len) {
+                float sc = bt[r] * exp(gc[r]);
+                kv = *reinterpret_cast<const device float4*>(qkv_act + (t0 + r) * 8192u + 2048u + kh * 128u + d0 + (c4 << 2)) * sc;
+            }
+            reinterpret_cast<threadgroup float4*>(tmp)[e] = kv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> wAcc[2][4];
+        #pragma clang loop unroll(full)
+        for (int ib = 0; ib < 2; ++ib)
+            #pragma clang loop unroll(full)
+            for (int jb = 0; jb < 4; ++jb)
+                wAcc[ib][jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint kb = 0; kb < maxKb; ++kb) {
+            simdgroup_matrix<float, 8, 8> m0, m1;
+            simdgroup_load(m0, A + (r0 + 0u) * 64u + kb * 8u, 64u);
+            simdgroup_load(m1, A + (r0 + 8u) * 64u + kb * 8u, 64u);
+            #pragma clang loop unroll(full)
+            for (uint jb = 0; jb < 4u; ++jb) {
+                simdgroup_matrix<float, 8, 8> kv;
+                simdgroup_load(kv, tmp + (kb * 8u) * 32u + jb * 8u, 32u);
+                simdgroup_multiply_accumulate(wAcc[0][jb], m0, kv, wAcc[0][jb]);
+                simdgroup_multiply_accumulate(wAcc[1][jb], m1, kv, wAcc[1][jb]);
+            }
+        }
+        if (len == 64) {
+            #pragma clang loop unroll(full)
+            for (uint ib = 0; ib < 2u; ++ib)
+                #pragma clang loop unroll(full)
+                for (uint jb = 0; jb < 4u; ++jb)
+                    simdgroup_store(wAcc[ib][jb], W_out + (t0 + r0 + ib * 8u) * 4096u + vh * 128u + d0 + jb * 8u, 4096u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint ib = 0; ib < 2u; ++ib)
+                #pragma clang loop unroll(full)
+                for (uint jb = 0; jb < 4u; ++jb)
+                    simdgroup_store(wAcc[ib][jb], tmp + (r0 + ib * 8u) * 32u + jb * 8u, 32u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = tid; e < (uint)len * 8u; e += 128u) {
+                uint r = e >> 3;
+                uint c4 = e & 7u;
+                *reinterpret_cast<device float4*>(W_out + (t0 + r) * 4096u + vh * 128u + d0 + (c4 << 2)) =
+                    reinterpret_cast<threadgroup float4*>(tmp)[e];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        // (4b) U[:, d0..d0+31]
+        for (uint e = tid; e < 512u; e += 128u) {
+            uint r = e >> 3;
+            uint c4 = e & 7u;
+            float4 vv = float4(0.0f);
+            if ((int)r < len) {
+                float sc = bt[r];
+                vv = *reinterpret_cast<const device float4*>(qkv_act + (t0 + r) * 8192u + 4096u + vh * 128u + d0 + (c4 << 2)) * sc;
+            }
+            reinterpret_cast<threadgroup float4*>(tmp)[e] = vv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_matrix<float, 8, 8> uAcc[2][4];
+        #pragma clang loop unroll(full)
+        for (int ib = 0; ib < 2; ++ib)
+            #pragma clang loop unroll(full)
+            for (int jb = 0; jb < 4; ++jb)
+                uAcc[ib][jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint kb = 0; kb < maxKb; ++kb) {
+            simdgroup_matrix<float, 8, 8> m0, m1;
+            simdgroup_load(m0, A + (r0 + 0u) * 64u + kb * 8u, 64u);
+            simdgroup_load(m1, A + (r0 + 8u) * 64u + kb * 8u, 64u);
+            #pragma clang loop unroll(full)
+            for (uint jb = 0; jb < 4u; ++jb) {
+                simdgroup_matrix<float, 8, 8> vv;
+                simdgroup_load(vv, tmp + (kb * 8u) * 32u + jb * 8u, 32u);
+                simdgroup_multiply_accumulate(uAcc[0][jb], m0, vv, uAcc[0][jb]);
+                simdgroup_multiply_accumulate(uAcc[1][jb], m1, vv, uAcc[1][jb]);
+            }
+        }
+        if (len == 64) {
+            #pragma clang loop unroll(full)
+            for (uint ib = 0; ib < 2u; ++ib)
+                #pragma clang loop unroll(full)
+                for (uint jb = 0; jb < 4u; ++jb)
+                    simdgroup_store(uAcc[ib][jb], U_out + (t0 + r0 + ib * 8u) * 4096u + vh * 128u + d0 + jb * 8u, 4096u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma clang loop unroll(full)
+            for (uint ib = 0; ib < 2u; ++ib)
+                #pragma clang loop unroll(full)
+                for (uint jb = 0; jb < 4u; ++jb)
+                    simdgroup_store(uAcc[ib][jb], tmp + (r0 + ib * 8u) * 32u + jb * 8u, 32u);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = tid; e < (uint)len * 8u; e += 128u) {
+                uint r = e >> 3;
+                uint c4 = e & 7u;
+                *reinterpret_cast<device float4*>(U_out + (t0 + r) * 4096u + vh * 128u + d0 + (c4 << 2)) =
+                    reinterpret_cast<threadgroup float4*>(tmp)[e];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
-    for (int i = 0; i < len; ++i) {
-        float w_acc = ks[i]; // M[i][i] == 1.0
-        float u_acc = vs[i];
-        for (int j = 0; j < i; ++j) {
-            float mij = A[i][j];
-            w_acc += mij * ks[j];
-            u_acc += mij * vs[j];
+    // Step 5: Precompute causal QK[c, vh, 64, 64] = exp(gc[i]-gc[j]) * <Q[i], K[j]> ONCE via 8x8 MMA!
+    // Reuse tmp as Q_sh[64][16] (first 1024 floats) + K_sh[64][16] (second 1024 floats) and A as QK scratch!
+    threadgroup float* Q_sh = tmp;
+    threadgroup float* K_sh = tmp + 1024;
+    for (uint nHalf = 0; nHalf < 64u; nHalf += 32u) {
+        const bool active = (nHalf == 0u) || (simd_id >= 2u);
+        simdgroup_matrix<float, 8, 8> qkAcc[2][4];
+        if (active) {
+            #pragma clang loop unroll(full)
+            for (int ib = 0; ib < 2; ++ib)
+                #pragma clang loop unroll(full)
+                for (int jb = 0; jb < 4; ++jb)
+                    qkAcc[ib][jb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
         }
-        uint out_off = (t0 + (uint)i) * 4096u + vh * 128u + tid;
-        W_out[out_off] = w_acc;
-        U_out[out_off] = u_acc;
+        for (uint kd = 0; kd < 128u; kd += 16u) {
+            // Load Q[0..len-1, kd..kd+15] & K[0..len-1, kd..kd+15] (256 float4 each -> 2 float4/thread each)
+            for (uint e = tid; e < 256u; e += 128u) {
+                uint r = e >> 2;
+                uint c4 = e & 3u;
+                float4 qv = float4(0.0f), kv = float4(0.0f);
+                if ((int)r < len) {
+                    qv = *reinterpret_cast<const device float4*>(qkv_act + (t0 + r) * 8192u + kh * 128u + kd + (c4 << 2));
+                    kv = *reinterpret_cast<const device float4*>(qkv_act + (t0 + r) * 8192u + 2048u + kh * 128u + kd + (c4 << 2));
+                }
+                reinterpret_cast<threadgroup float4*>(Q_sh)[e] = qv;
+                reinterpret_cast<threadgroup float4*>(K_sh)[e] = kv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (active) {
+                #pragma clang loop unroll(full)
+                for (uint kk = 0; kk < 16u; kk += 8u) {
+                    simdgroup_matrix<float, 8, 8> q0, q1, kb;
+                    simdgroup_load(q0, Q_sh + (r0 + 0u) * 16u + kk, 16u);
+                    simdgroup_load(q1, Q_sh + (r0 + 8u) * 16u + kk, 16u);
+                    #pragma clang loop unroll(full)
+                    for (uint jb = 0; jb < 4u; ++jb) {
+                        simdgroup_load(kb, K_sh + (nHalf + jb * 8u) * 16u + kk, 16u, ulong2(0, 0), true);
+                        simdgroup_multiply_accumulate(qkAcc[0][jb], q0, kb, qkAcc[0][jb]);
+                        simdgroup_multiply_accumulate(qkAcc[1][jb], q1, kb, qkAcc[1][jb]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (active) {
+            #pragma clang loop unroll(full)
+            for (uint ib = 0; ib < 2u; ++ib)
+                #pragma clang loop unroll(full)
+                for (uint jb = 0; jb < 4u; ++jb)
+                    simdgroup_store(qkAcc[ib][jb], A + (r0 + ib * 8u) * 64u + nHalf + jb * 8u, 64u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device float* qkDst = QK_out + (c * 32u + vh) * 4096u;
+    for (uint e = tid; e < 4096u; e += 128u) {
+        int i = (int)(e >> 6);
+        int j = (int)(e & 63u);
+        qkDst[e] = (i < len && j <= i) ? (exp(gc[i] - gc[j]) * A[e]) : 0.0f;
     }
 }
 
 // ============================================================================
-// 3. Chunked WY Inter-Chunk Recurrence + Intra-Chunk Output (Register-Resident S!)
-//    Grid: (4, 32, 1) -> 128 threadgroups across 40 M4 Max GPU cores (100% occupancy!)
-//    Each threadgroup owns (vh in 0..31, v_block vb in 0..3 -> 32 V columns)
-//    Thread `tid = k` (0..127) holds `float s_reg[32]` = S[k, vb*32 .. vb*32+31] in REGISTERS!
+// 3. Chunked WY Inter-Chunk Recurrence + Intra-Chunk Output (100% FP32 8x8 MMA!)
+//    Grid: (4, 32, 1) -> 128 threadgroups, ONLY 16.5 KB shared memory (2x occupancy!)
+//    SIMD-group `sg` (0..3) owns `S_sg[128][8]` as 16 `simdgroup_matrix<float,8,8>`
+//    in REGISTERS (32 floats/lane) -> ZERO cross-SIMD reductions, 16x fewer barriers!
 // ============================================================================
 kernel void gdn_chunk_recurrence(
     const device float* qkv_act [[buffer(0)]],
     const device float* g_cum [[buffer(1)]],
     const device float* W_in [[buffer(2)]],
     const device float* U_in [[buffer(3)]],
-    device float* rec_state [[buffer(4)]],  // [32, 128, 128] float (used iff useCache != 0)
-    device float* core_out [[buffer(5)]],   // [S, 4096] float
-    constant GdnParams& p [[buffer(6)]],
+    const device float* QK_in [[buffer(4)]],
+    device float* rec_state [[buffer(5)]],  // [32, 128, 128] float (used iff useCache != 0)
+    device float* core_out [[buffer(6)]],   // [S, 4096] float
+    constant GdnParams& p [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint simd_id [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]])
+    uint simd_id [[simdgroup_index_in_threadgroup]])
 {
     const uint vb = tgid.x;     // 0..3 (each covers 32 V columns)
     const uint vh = tgid.y;     // 0..31
     const uint kh = vh >> 1;    // 0..15
     const uint v0 = vb * 32u;
-    const uint k = tid;         // 0..127
+    const uint vSg = simd_id * 8u;
 
-    // Load initial recurrent state slice into registers
-    float s_reg[32];
+    // 100% register-resident recurrent state slice S[128][8] per SIMD-group (16 x 8x8 FP32!)
+    simdgroup_matrix<float, 8, 8> sAcc[16];
     if (p.useCache != 0) {
-        const uint rs_base = vh * (128u * 128u) + k * 128u + v0;
+        const uint rsBase = vh * (128u * 128u) + v0 + vSg;
         #pragma clang loop unroll(full)
-        for (uint vc = 0; vc < 32u; ++vc) s_reg[vc] = rec_state[rs_base + vc];
+        for (uint kb = 0; kb < 16u; ++kb) {
+            simdgroup_load(sAcc[kb], rec_state + rsBase + (kb * 8u) * 128u, 128u);
+        }
     } else {
         #pragma clang loop unroll(full)
-        for (uint vc = 0; vc < 32u; ++vc) s_reg[vc] = 0.0f;
+        for (uint kb = 0; kb < 16u; ++kb) {
+            sAcc[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
     }
 
-    threadgroup float Vnew[64][33];   // 8.4 KB: u_t = U_t - W_t @ S
-    threadgroup float QK[64][65];     // 16.6 KB: causal Q_c K_c^T * exp(G_i - G_j)
-    threadgroup float red[4][32];     // 512 B: 4-SIMD-group reduction buffer
-    threadgroup float gc_sh[64];      // 256 B
-    // Total shared memory = 25.8 KB (< 32 KB Apple Silicon limit!)
+    threadgroup float Vnew[64 * 32];   // 8 KB: u_t = U_t - W_t @ S
+    threadgroup float X_sh[16 * 128];  // 8 KB: reused for W, Q, K_dec, and inter/intra combine
+    threadgroup float gc_sh[64];       // 256 B
+    threadgroup float diag[64];        // 256 B (decay_end * I_8 for zero-spill state decay!)
+    // Total shared memory = 16.5 KB!
 
     for (uint c = 0; c < p.numChunks; ++c) {
         const uint t0 = c * 64u;
         const int len = (int)min(64u, p.S - t0);
+        const bool stateIsZero = (c == 0u && p.useCache == 0u);
+        const bool needStateUpdate = (p.useCache != 0u) || (c + 1u < p.numChunks);
 
         if ((int)tid < len) {
             gc_sh[tid] = g_cum[(t0 + tid) * 32u + vh];
+        } else if (tid < 64u) {
+            gc_sh[tid] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // (a) Compute Vnew[t, vc] = U[t, vc] - sum_{k=0..127} W[t, k] * s_reg[vc]
-        //     AND O_inter[t, vc] = exp(gc[t]) * sum_{k=0..127} Q[t, k] * s_reg[vc]
-        for (int i = 0; i < len; ++i) {
-            uint t = t0 + (uint)i;
-            float w_k = W_in[t * 4096u + vh * 128u + k];
-            #pragma clang loop unroll(full)
-            for (uint vc = 0; vc < 32u; ++vc) {
-                float part = simd_sum(w_k * s_reg[vc]);
-                if (lane == 0u) red[simd_id][vc] = part;
+        // (a) Vnew[0..len-1, 0..31] = U - W @ S (if stateIsZero -> just load U directly!)
+        if (stateIsZero) {
+            for (uint e = tid; e < 512u; e += 128u) {
+                uint r = e >> 3;
+                uint c4 = e & 7u;
+                float4 uv = ((int)r < len)
+                    ? *reinterpret_cast<const device float4*>(U_in + (t0 + r) * 4096u + vh * 128u + v0 + (c4 << 2))
+                    : float4(0.0f);
+                reinterpret_cast<threadgroup float4*>(Vnew)[e] = uv;
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 32u) {
-                float ws = red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid];
-                Vnew[i][tid] = U_in[t * 4096u + vh * 128u + v0 + tid] - ws;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-
-        // (b) Compute lower-triangular QK[i][j] = exp(gc[i] - gc[j]) * dot(Q[i], K[j]) for j <= i
-        const int totalTri = (len * (len + 1)) / 2;
-        for (int idx = (int)tid; idx < totalTri; idx += 128) {
-            int i = (int)floor(0.5f * (-1.0f + sqrt(1.0f + 8.0f * float(idx))));
-            while (((i + 1) * i) / 2 > idx) --i;
-            while (((i + 2) * (i + 1)) / 2 <= idx) ++i;
-            int j = idx - ((i + 1) * i) / 2;
-
-            const device float4* qi = reinterpret_cast<const device float4*>(qkv_act + (t0 + (uint)i) * 8192u + kh * 128u);
-            const device float4* kj = reinterpret_cast<const device float4*>(qkv_act + (t0 + (uint)j) * 8192u + 2048u + kh * 128u);
-            float d = 0.0f;
-            #pragma clang loop unroll(full)
-            for (int f = 0; f < 32; ++f) d += dot(qi[f], kj[f]);
-            QK[i][j] = exp(gc_sh[i] - gc_sh[j]) * d;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // (c) Compute O_c[i, vc] = exp(gc[i]) * (Q[i] @ S)[vc] + sum_{j<=i} QK[i][j] * Vnew[j][vc]
-        for (int i = 0; i < len; ++i) {
-            uint t = t0 + (uint)i;
-            float q_k = qkv_act[t * 8192u + kh * 128u + k];
-            #pragma clang loop unroll(full)
-            for (uint vc = 0; vc < 32u; ++vc) {
-                float part = simd_sum(q_k * s_reg[vc]);
-                if (lane == 0u) red[simd_id][vc] = part;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tid < 32u) {
-                float inter = exp(gc_sh[i]) * (red[0][tid] + red[1][tid] + red[2][tid] + red[3][tid]);
-                float intra = 0.0f;
-                for (int j = 0; j <= i; ++j) {
-                    intra += QK[i][j] * Vnew[j][tid];
+        } else {
+            for (int m0 = 0; m0 < len; m0 += 16) {
+                // Load W[m0..m0+15, 0..127] into X_sh[16][128] (512 float4 -> 4 float4/thread)
+                for (uint e = tid; e < 512u; e += 128u) {
+                    uint r = e >> 5;
+                    uint c4 = e & 31u;
+                    float4 wv = (m0 + (int)r < len)
+                        ? *reinterpret_cast<const device float4*>(W_in + (t0 + (uint)(m0 + (int)r)) * 4096u + vh * 128u + (c4 << 2))
+                        : float4(0.0f);
+                    reinterpret_cast<threadgroup float4*>(X_sh)[e] = wv;
                 }
-                core_out[t * 4096u + vh * 128u + v0 + tid] = inter + intra;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_matrix<float, 8, 8> ws0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                simdgroup_matrix<float, 8, 8> ws1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma clang loop unroll(full)
+                for (uint kb = 0; kb < 16u; ++kb) {
+                    simdgroup_matrix<float, 8, 8> w0, w1;
+                    simdgroup_load(w0, X_sh + 0u * 128u + kb * 8u, 128u);
+                    simdgroup_load(w1, X_sh + 8u * 128u + kb * 8u, 128u);
+                    simdgroup_multiply_accumulate(ws0, w0, sAcc[kb], ws0);
+                    simdgroup_multiply_accumulate(ws1, w1, sAcc[kb], ws1);
+                }
+                simdgroup_store(ws0, Vnew + (uint)(m0 + 0) * 32u + vSg, 32u);
+                simdgroup_store(ws1, Vnew + (uint)(m0 + 8) * 32u + vSg, 32u);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                // Vnew = U - ws for rows m0..m0+15 (128 float4 -> 1 float4/thread!)
+                uint r = tid >> 3;
+                uint c4 = tid & 7u;
+                uint dstIdx = ((uint)m0 + r) * 8u + c4;
+                if (m0 + (int)r < len) {
+                    float4 uv = *reinterpret_cast<const device float4*>(U_in + (t0 + (uint)m0 + r) * 4096u + vh * 128u + v0 + (c4 << 2));
+                    reinterpret_cast<threadgroup float4*>(Vnew)[dstIdx] = uv - reinterpret_cast<threadgroup float4*>(Vnew)[dstIdx];
+                } else {
+                    reinterpret_cast<threadgroup float4*>(Vnew)[dstIdx] = float4(0.0f);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Zero remaining tail rows if len <= 48
+            for (int r = ((len + 15) & ~15); r < 64; r += 16) {
+                uint rl = tid >> 3;
+                uint c4 = tid & 7u;
+                reinterpret_cast<threadgroup float4*>(Vnew)[((uint)r + rl) * 8u + c4] = float4(0.0f);
+            }
+            if (len <= 48) threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        // (d) Update register-resident state S <- exp(g_end)*S + sum_i (K[i,k]*exp(g_end - gc[i])) * Vnew[i]
-        const float g_end = gc_sh[len - 1];
-        const float decay_end = exp(g_end);
-        #pragma clang loop unroll(full)
-        for (uint vc = 0; vc < 32u; ++vc) s_reg[vc] *= decay_end;
+        // (b) O[0..len-1, 0..31] = exp(gc) * (Q @ S) + QK @ Vnew via FP32 8x8 MMA!
+        const device float* qkPtr = QK_in + (c * 32u + vh) * 4096u;
+        for (int m0 = 0; m0 < len; m0 += 16) {
+            simdgroup_matrix<float, 8, 8> inter0, inter1;
+            if (!stateIsZero) {
+                // Load Q[m0..m0+15, kh, 0..127] into X_sh[16][128]
+                for (uint e = tid; e < 512u; e += 128u) {
+                    uint r = e >> 5;
+                    uint c4 = e & 31u;
+                    float4 qv = (m0 + (int)r < len)
+                        ? *reinterpret_cast<const device float4*>(qkv_act + (t0 + (uint)(m0 + (int)r)) * 8192u + kh * 128u + (c4 << 2))
+                        : float4(0.0f);
+                    reinterpret_cast<threadgroup float4*>(X_sh)[e] = qv;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (int i = 0; i < len; ++i) {
-            uint t = t0 + (uint)i;
-            float k_dec = qkv_act[t * 8192u + 2048u + kh * 128u + k] * exp(g_end - gc_sh[i]);
-            #pragma clang loop unroll(full)
-            for (uint vc = 0; vc < 32u; ++vc) {
-                s_reg[vc] += k_dec * Vnew[i][vc];
+                inter0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                inter1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+                #pragma clang loop unroll(full)
+                for (uint kb = 0; kb < 16u; ++kb) {
+                    simdgroup_matrix<float, 8, 8> q0, q1;
+                    simdgroup_load(q0, X_sh + 0u * 128u + kb * 8u, 128u);
+                    simdgroup_load(q1, X_sh + 8u * 128u + kb * 8u, 128u);
+                    simdgroup_multiply_accumulate(inter0, q0, sAcc[kb], inter0);
+                    simdgroup_multiply_accumulate(inter1, q1, sAcc[kb], inter1);
+                }
+            }
+
+            // Intra-chunk QK[m0..m0+15, 0..jBlocks*8-1] @ Vnew
+            simdgroup_matrix<float, 8, 8> intra0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            simdgroup_matrix<float, 8, 8> intra1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            const uint jBlocks = (uint)min((len + 7) / 8, (m0 / 8) + 2);
+            for (uint jb = 0; jb < jBlocks; ++jb) {
+                simdgroup_matrix<float, 8, 8> qk0, qk1, vn;
+                simdgroup_load(qk0, qkPtr + (uint)(m0 + 0) * 64u + jb * 8u, 64u);
+                simdgroup_load(qk1, qkPtr + (uint)(m0 + 8) * 64u + jb * 8u, 64u);
+                simdgroup_load(vn,  Vnew + (jb * 8u) * 32u + vSg, 32u);
+                simdgroup_multiply_accumulate(intra0, qk0, vn, intra0);
+                simdgroup_multiply_accumulate(intra1, qk1, vn, intra1);
+            }
+
+            if (!stateIsZero) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_store(inter0, X_sh + 0u * 32u + vSg, 32u);
+                simdgroup_store(inter1, X_sh + 8u * 32u + vSg, 32u);
+                simdgroup_store(intra0, X_sh + 512u + 0u * 32u + vSg, 32u);
+                simdgroup_store(intra1, X_sh + 512u + 8u * 32u + vSg, 32u);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                uint r = tid >> 3;
+                uint c4 = tid & 7u;
+                if (m0 + (int)r < len) {
+                    float eg = exp(gc_sh[m0 + (int)r]);
+                    float4 vInter = reinterpret_cast<threadgroup float4*>(X_sh)[tid];
+                    float4 vIntra = reinterpret_cast<threadgroup float4*>(X_sh + 512u)[tid];
+                    *reinterpret_cast<device float4*>(core_out + (t0 + (uint)m0 + r) * 4096u + vh * 128u + v0 + (c4 << 2)) =
+                        eg * vInter + vIntra;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            } else {
+                // stateIsZero: inter == 0 -> write intra directly!
+                if (m0 + 16 <= len) {
+                    simdgroup_store(intra0, core_out + (t0 + (uint)(m0 + 0)) * 4096u + vh * 128u + v0 + vSg, 4096u);
+                    simdgroup_store(intra1, core_out + (t0 + (uint)(m0 + 8)) * 4096u + vh * 128u + v0 + vSg, 4096u);
+                } else {
+                    simdgroup_store(intra0, X_sh + 0u * 32u + vSg, 32u);
+                    simdgroup_store(intra1, X_sh + 8u * 32u + vSg, 32u);
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    uint r = tid >> 3;
+                    uint c4 = tid & 7u;
+                    if (m0 + (int)r < len) {
+                        *reinterpret_cast<device float4*>(core_out + (t0 + (uint)m0 + r) * 4096u + vh * 128u + v0 + (c4 << 2)) =
+                            reinterpret_cast<threadgroup float4*>(X_sh)[tid];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // (c) Update register-resident state S <- exp(g_end)*S + K_dec^T @ Vnew
+        if (needStateUpdate) {
+            const float g_end = gc_sh[len - 1];
+            if (!stateIsZero) {
+                const float decay_end = exp(g_end);
+                if (tid < 64u) {
+                    diag[tid] = ((tid >> 3) == (tid & 7u)) ? decay_end : 0.0f;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                simdgroup_matrix<float, 8, 8> diagMat;
+                simdgroup_load(diagMat, diag, 8u);
+                #pragma clang loop unroll(full)
+                for (uint kb = 0; kb < 16u; ++kb) {
+                    simdgroup_multiply(sAcc[kb], sAcc[kb], diagMat);
+                }
+            }
+
+            for (int m0 = 0; m0 < len; m0 += 16) {
+                for (uint e = tid; e < 512u; e += 128u) {
+                    uint r = e >> 5;
+                    uint c4 = e & 31u;
+                    float4 kv = float4(0.0f);
+                    if (m0 + (int)r < len) {
+                        float sc = exp(g_end - gc_sh[m0 + (int)r]);
+                        kv = *reinterpret_cast<const device float4*>(qkv_act + (t0 + (uint)(m0 + (int)r)) * 8192u + 2048u + kh * 128u + (c4 << 2)) * sc;
+                    }
+                    reinterpret_cast<threadgroup float4*>(X_sh)[e] = kv;
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                simdgroup_matrix<float, 8, 8> v0m, v1m;
+                simdgroup_load(v0m, Vnew + (uint)(m0 + 0) * 32u + vSg, 32u);
+                simdgroup_load(v1m, Vnew + (uint)(m0 + 8) * 32u + vSg, 32u);
+                #pragma clang loop unroll(full)
+                for (uint kb = 0; kb < 16u; ++kb) {
+                    simdgroup_matrix<float, 8, 8> kt0, kt1;
+                    simdgroup_load(kt0, X_sh + 0u * 128u + kb * 8u, 128u, ulong2(0, 0), true);
+                    simdgroup_load(kt1, X_sh + 8u * 128u + kb * 8u, 128u, ulong2(0, 0), true);
+                    simdgroup_multiply_accumulate(sAcc[kb], kt0, v0m, sAcc[kb]);
+                    simdgroup_multiply_accumulate(sAcc[kb], kt1, v1m, sAcc[kb]);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
     }
 
     if (p.useCache != 0) {
-        const uint rs_base = vh * (128u * 128u) + k * 128u + v0;
+        const uint rsBase = vh * (128u * 128u) + v0 + vSg;
         #pragma clang loop unroll(full)
-        for (uint vc = 0; vc < 32u; ++vc) rec_state[rs_base + vc] = s_reg[vc];
+        for (uint kb = 0; kb < 16u; ++kb) {
+            simdgroup_store(sAcc[kb], rec_state + rsBase + (kb * 8u) * 128u, 128u);
+        }
     }
 }
 

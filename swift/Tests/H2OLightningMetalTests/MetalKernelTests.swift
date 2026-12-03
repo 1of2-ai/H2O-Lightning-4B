@@ -272,6 +272,7 @@ struct MetalKernelTests {
         let bufGC = Self.makeEmptyBuf(bytes: S * 32 * 4)
         let bufW = Self.makeEmptyBuf(bytes: S * 4096 * 4)
         let bufU = Self.makeEmptyBuf(bytes: S * 4096 * 4)
+        let bufQK = Self.makeEmptyBuf(bytes: ((S + 63) / 64) * 32 * 64 * 64 * 4)
         let bufRec = Self.makeEmptyBuf(bytes: 32 * 128 * 128 * 4)
         let bufOut = Self.makeEmptyBuf(bytes: S * 4096 * 4)
 
@@ -286,7 +287,8 @@ struct MetalKernelTests {
         enc.setBuffer(bufGC, offset: 0, index: 3)
         enc.setBuffer(bufW, offset: 0, index: 4)
         enc.setBuffer(bufU, offset: 0, index: 5)
-        enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 6)
+        enc.setBuffer(bufQK, offset: 0, index: 6)
+        enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
         enc.dispatchThreadgroups(MTLSize(width: Int(gp.numChunks), height: 32, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
@@ -295,9 +297,10 @@ struct MetalKernelTests {
         enc.setBuffer(bufGC, offset: 0, index: 1)
         enc.setBuffer(bufW, offset: 0, index: 2)
         enc.setBuffer(bufU, offset: 0, index: 3)
-        enc.setBuffer(bufRec, offset: 0, index: 4)
-        enc.setBuffer(bufOut, offset: 0, index: 5)
-        enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 6)
+        enc.setBuffer(bufQK, offset: 0, index: 4)
+        enc.setBuffer(bufRec, offset: 0, index: 5)
+        enc.setBuffer(bufOut, offset: 0, index: 6)
+        enc.setBytes(&gp, length: MemoryLayout<GdnParams>.stride, index: 7)
         enc.dispatchThreadgroups(MTLSize(width: 4, height: 32, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
@@ -379,14 +382,15 @@ struct MetalKernelTests {
         #expect(stepErr < 1e-4, "gdn_step_decode err=\(stepErr)")
     }
 
-    // 5. Verify FlashAttention-2 (Backbone bidirectional + causal + decode, and ViT MMA d=64)
+    // 5. Verify FlashAttention-2 (Backbone MPP bidirectional + causal + decode, and ViT MPP d=64)
     @Test func flashAttentionBackboneAndVitParity() throws {
-        let S = 45 // non-multiple of 32
+        let S = 73 // spans > 64 KV tile & non-multiple of 32!
         var rng = RNG()
-        let Q = (0..<(S * 16 * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
-        let Gate = (0..<(S * 16 * 256)).map { _ in Float16(rng.nextUniform() * 0.5) }
-        let K = (0..<(S * 4 * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
-        let V = (0..<(S * 4 * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+        // Head-major layout: Q, Gate [16, S, 256], K, V [4, S, 256]
+        let Q = (0..<(16 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+        let Gate = (0..<(16 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.5) }
+        let K = (0..<(4 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
+        let V = (0..<(4 * S * 256)).map { _ in Float16(rng.nextUniform() * 0.3) }
 
         let bQ = Self.makeBuf(Q), bG = Self.makeBuf(Gate), bK = Self.makeBuf(K), bV = Self.makeBuf(V)
         let bOutBi = Self.makeEmptyBuf(bytes: S * 16 * 256 * 2)
@@ -396,24 +400,24 @@ struct MetalKernelTests {
         let cb = Self.queue.makeCommandBuffer()!
         let enc = cb.makeComputeCommandEncoder()!
 
-        var pBi = AttnParams(S: UInt32(S), kvLen: UInt32(S), cacheOffset: 0, isBidirectional: 1, lastTokenOnly: 0)
+        var pBi = AttnParams(S: UInt32(S), kvLen: UInt32(S), kvStride: UInt32(S), cacheOffset: 0, isBidirectional: 1, lastTokenOnly: 0)
         enc.setComputePipelineState(Self.pipelines.flashAttn2Backbone)
         enc.setBuffer(bQ, offset: 0, index: 0); enc.setBuffer(bG, offset: 0, index: 1)
         enc.setBuffer(bK, offset: 0, index: 2); enc.setBuffer(bV, offset: 0, index: 3)
         enc.setBuffer(bOutBi, offset: 0, index: 4); enc.setBytes(&pBi, length: MemoryLayout<AttnParams>.stride, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (S + 3) / 4, height: 16, depth: 1),
+        enc.dispatchThreadgroups(MTLSize(width: (S + 31) / 32, height: 16, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-        var pCa = AttnParams(S: UInt32(S), kvLen: UInt32(S), cacheOffset: 0, isBidirectional: 0, lastTokenOnly: 0)
+        var pCa = AttnParams(S: UInt32(S), kvLen: UInt32(S), kvStride: UInt32(S), cacheOffset: 0, isBidirectional: 0, lastTokenOnly: 0)
         enc.setBuffer(bOutCa, offset: 0, index: 4); enc.setBytes(&pCa, length: MemoryLayout<AttnParams>.stride, index: 5)
-        enc.dispatchThreadgroups(MTLSize(width: (S + 3) / 4, height: 16, depth: 1),
+        enc.dispatchThreadgroups(MTLSize(width: (S + 31) / 32, height: 16, depth: 1),
                                  threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
 
-        // Decode kernel on last row (S-1) attending to all S keys
-        var pDec = AttnParams(S: 1, kvLen: UInt32(S), cacheOffset: UInt32(S - 1), isBidirectional: 0, lastTokenOnly: 0)
+        // Decode kernel on last row (S-1) attending to all S keys (mirrors Layer-31 pruneLast!)
+        var pDec = AttnParams(S: UInt32(S), kvLen: UInt32(S), kvStride: UInt32(S), cacheOffset: 0, isBidirectional: 0, lastTokenOnly: 1)
         enc.setComputePipelineState(Self.pipelines.flashAttnDecodeGQA)
-        enc.setBuffer(bQ, offset: (S - 1) * 16 * 256 * 2, index: 0)
-        enc.setBuffer(bG, offset: (S - 1) * 16 * 256 * 2, index: 1)
+        enc.setBuffer(bQ, offset: 0, index: 0)
+        enc.setBuffer(bG, offset: 0, index: 1)
         enc.setBuffer(bK, offset: 0, index: 2); enc.setBuffer(bV, offset: 0, index: 3)
         enc.setBuffer(bOutDec, offset: 0, index: 4); enc.setBytes(&pDec, length: MemoryLayout<AttnParams>.stride, index: 5)
         enc.dispatchThreadgroups(MTLSize(width: 16, height: 1, depth: 1),
@@ -425,18 +429,18 @@ struct MetalKernelTests {
         let outCa = Self.readBuf(bOutCa, as: Float16.self, count: S * 16 * 256)
         let outDec = Self.readBuf(bOutDec, as: Float16.self, count: 16 * 256)
 
-        // Exact reference on head 5, rows 0, 17, S-1
+        // Exact reference on heads 0 & 5, rows 0, 31, 32, 64, S-1
         var errBi: Float = 0, errCa: Float = 0, errDec: Float = 0
         for qh in [0, 5] {
             let kvh = qh >> 2
-            for qi in [0, 17, S - 1] {
+            for qi in [0, 31, 32, 64, S - 1] {
                 for isBi in [true, false] {
                     let lim = isBi ? S : (qi + 1)
                     var scores = [Float](repeating: 0, count: lim)
                     var m: Float = -1e30
                     for kj in 0..<lim {
                         var d: Float = 0
-                        for x in 0..<256 { d += Float(Q[(qi * 16 + qh) * 256 + x]) * Float(K[(kj * 4 + kvh) * 256 + x]) }
+                        for x in 0..<256 { d += Float(Q[(qh * S + qi) * 256 + x]) * Float(K[(kvh * S + kj) * 256 + x]) }
                         scores[kj] = d * 0.0625
                         m = max(m, scores[kj])
                     }
@@ -444,8 +448,8 @@ struct MetalKernelTests {
                     for kj in 0..<lim { scores[kj] = exp(scores[kj] - m); l += scores[kj] }
                     for x in 0..<256 {
                         var acc: Float = 0
-                        for kj in 0..<lim { acc += scores[kj] * Float(V[(kj * 4 + kvh) * 256 + x]) }
-                        let gVal = 1.0 / (1.0 + exp(-Float(Gate[(qi * 16 + qh) * 256 + x])))
+                        for kj in 0..<lim { acc += scores[kj] * Float(V[(kvh * S + kj) * 256 + x]) }
+                        let gVal = 1.0 / (1.0 + exp(-Float(Gate[(qh * S + qi) * 256 + x])))
                         let ref = (acc / l) * gVal
                         let got = Float((isBi ? outBi : outCa)[(qi * 16 + qh) * 256 + x])
                         if isBi { errBi = max(errBi, abs(got - ref)) }
@@ -665,5 +669,48 @@ struct MetalKernelTests {
             try data.write(to: outDir.appendingPathComponent("\(bucket.name).f16"))
             print("[M-G1] MetalVisionEncoder \(bucket.name) (N=\(bucket.numPatches), T=\(bucket.numTokens)): \(String(format: "%.2f", enc.gpuMs)) ms GPU")
         }
+    }
+
+    // 9. Verify PrefixSession (compact partial KV + GDN state snapshot) matches full one-way `decide`!
+    @Test func prefixSessionMatchesOneWayDecide() throws {
+        let modelDir = Self.repoRoot.appendingPathComponent("models/h2o-lightning-4b-v2.0.3")
+        let weightsURL = Self.repoRoot.appendingPathComponent("exports/metal/h2o_lightning_4b_q4q8.h2ometal")
+        let decider = try H2OMetalDecider(modelDir: modelDir, weightsURL: weightsURL)
+
+        let stateText = "Order #94821: 3x Mechanical Keyboard ($129 each), Shipping: Express 2-Day, Status: Delivered on Oct 14, Refund requested: Oct 16 citing broken spacebar."
+        let opts = [
+            H2OMetalDecider.OptionItem(name: "approve", description: "Approve refund request"),
+            H2OMetalDecider.OptionItem(name: "deny", description: "Deny refund request"),
+            H2OMetalDecider.OptionItem(name: "escalate", description: "Escalate to supervisor"),
+        ]
+        let instr = "Should this refund be approved based on a 30-day defective-item policy?"
+
+        let fullOneWay = try decider.decide(
+            type: .choice, stateText: stateText, instructions: instr, options: opts,
+            bidirectional: false, useCalibrator: true
+        )
+        let session = try decider.makePrefixSession(stateText: stateText)
+        let fromPrefix1 = try decider.decideWithPrefix(
+            session: session, type: .choice, instructions: instr, options: opts, useCalibrator: true
+        )
+        // Call twice to verify immutable session snapshot is not mutated across follow-up calls!
+        let fromPrefix2 = try decider.decideWithPrefix(
+            session: session, type: .choice, instructions: instr, options: opts, useCalibrator: true
+        )
+
+        #expect(fullOneWay.choice == fromPrefix1.choice)
+        #expect(fromPrefix1.choice == fromPrefix2.choice)
+        var maxDP = 0.0
+        for (a, b) in zip(fullOneWay.rawProbsT1, fromPrefix1.rawProbsT1) {
+            maxDP = max(maxDP, abs(a - b))
+        }
+        var maxRepeat = 0.0
+        for (a, b) in zip(fromPrefix1.rawProbsT1, fromPrefix2.rawProbsT1) {
+            maxRepeat = max(maxRepeat, abs(a - b))
+        }
+        print(String(format: "[M4] PrefixSession parity vs full one-way: maxDP=%.2e repeatDiff=%.2e (%.2f ms)",
+                     maxDP, maxRepeat, fromPrefix2.backboneMs))
+        #expect(maxDP < 5e-3, "PrefixSession raw_dp mismatch: \(maxDP)")
+        #expect(maxRepeat == 0.0, "PrefixSession mutated across calls: \(maxRepeat)")
     }
 }

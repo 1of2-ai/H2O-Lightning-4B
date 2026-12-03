@@ -1,0 +1,34 @@
+{
+  "backend" : "metal",
+  "box_960x544_warm_wall_ms" : 1078.1703749999999,
+  "box_raw_text" : "{\"bbox_2d\": [667, 708, 893, 812]}",
+  "images" : {
+    "l960x544" : {
+      "backbone_ms" : 346.41887500765733,
+      "seq_len" : 595,
+      "total_ms" : 477.37870833952911,
+      "vision_ms" : 130.95983333187178
+    },
+    "l1280x736" : {
+      "backbone_ms" : 560.48474999261089,
+      "seq_len" : 1005,
+      "total_ms" : 850.01512497547083,
+      "vision_ms" : 289.53037498285994
+    },
+    "s448" : {
+      "backbone_ms" : 173.17349999211729,
+      "seq_len" : 281,
+      "total_ms" : 221.46495833294466,
+      "vision_ms" : 48.291458340827376
+    }
+  },
+  "init_ms" : 605.03429200000005,
+  "mmap_ms" : 17.128166,
+  "prefix_followup_p50_ms" : 43.960083334241062,
+  "prefix_session_setup_ms" : 353.00999999162741,
+  "text_batch_20_decisions_per_sec" : 12.336362332600791,
+  "text_cold_first_ms" : 91.520833317190409,
+  "text_seq_len" : 109,
+  "text_warm_min_ms" : 80.024041672004387,
+  "text_warm_p50_ms" : 80.251666688127443
+}
