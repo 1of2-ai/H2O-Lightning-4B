@@ -1,6 +1,7 @@
 import CoreAI
 import CoreGraphics
 import Foundation
+@_exported import H2OLightningHost
 
 /// High-level Swift 6 Core AI runtime for H2O-Lightning-4B v2.0.3 (macOS 27.2+ Apple Silicon GPU).
 ///

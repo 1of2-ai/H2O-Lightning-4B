@@ -10,6 +10,7 @@ exports/
 work/
 *.aimodel/
 *.aimodelc/
+*.h2ometal
 *.safetensors
 *.bin
 *.pt

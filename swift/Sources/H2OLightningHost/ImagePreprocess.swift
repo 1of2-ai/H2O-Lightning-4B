@@ -116,14 +116,14 @@ public enum ImagePreprocess {
         return 0.0
     }
 
-    private struct CoeffTable {
-        let xmins: [Int]
-        let counts: [Int]
-        let ksize: Int
-        let coeffs: [Int32] // [outSize * ksize]
+    public struct CoeffTable: Sendable {
+        public let xmins: [Int]
+        public let counts: [Int]
+        public let ksize: Int
+        public let coeffs: [Int32] // [outSize * ksize]
     }
 
-    private static func precomputeCoeffs(inSize: Int, outSize: Int) -> CoeffTable {
+    public static func precomputeCoeffs(inSize: Int, outSize: Int) -> CoeffTable {
         let scale = Double(inSize) / Double(outSize)
         let fscale = max(scale, 1.0)
         let support = 2.0 * fscale
