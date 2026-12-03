@@ -1,0 +1,50 @@
+# Core AI native Q4_K_M-equivalent for H2O-Lightning-4B v2.0.3
+# Mirrors h2o-lightning-4b-Q4_K_M.gguf's exact 32 Q6_K body tensors via Apple coreai-opt n_bits=6,
+# while upgrading tiny GDN decay/update gates (in_proj_a, in_proj_b: 3.9M params, ~8 MB)
+# and the ~300-row readout_lm_head (~1.5 MB) to unquantized FP16.
+kmeans_palettization_config:
+  global_config:
+    op_state_spec:
+      weight:
+        n_bits: 4
+        granularity:
+          type: per_grouped_channel
+          axis: 0
+          group_size: 32
+
+  module_type_configs:
+    torch.nn.modules.sparse.Embedding: null
+    coreai_models.primitives.ios.embedding.LoadEmbeddings: null
+
+  module_name_configs:
+    # Tiny GDN decay/update gates (3.9M params total) + exact readout head (~1.5 MB) kept FP16
+    'extend\.model\.layers\.\d+\.linear_attn\.in_proj_(a|b)$': null
+    'extend\.readout_lm_head$': null
+
+    # Exact H2O Q4_K_M Q6_K promotions (32 body tensors, 639.7M params -> ~0.52 GB)
+    'extend\.model\.layers\.(0|1|2|3|6|9|12|15|18|21|24|27|28|29|30|31)\.mlp\.down_proj$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32
+
+    'extend\.model\.layers\.(0|1|2|6|9|12|18|21|24|28|29|30)\.linear_attn\.in_proj_qkv$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32
+
+    'extend\.model\.layers\.(3|15|27|31)\.self_attn\.v_proj$':
+      op_state_spec:
+        weight:
+          n_bits: 6
+          granularity:
+            type: per_grouped_channel
+            axis: 0
+            group_size: 32

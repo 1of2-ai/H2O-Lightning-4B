@@ -12,6 +12,7 @@ dependencies = [
     "coreai-torch==0.4.3",
     "coreai-opt[flash-kmeans]==0.4.0",
     "torch==2.9.0",
+    "torchvision==0.24.0",
     "transformers==5.12.1",
     "tokenizers==0.22.2",
     "accelerate>=1.12,<2.0",
