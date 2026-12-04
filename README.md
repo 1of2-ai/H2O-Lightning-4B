@@ -7,7 +7,7 @@ Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** infe
 | Metric / Workload | Apple Core AI (`.aimodel`) | Metal Standard (`q4q8`, `2.85 GiB` active) | Metal Compact (`q4_compact`, `2.17 GiB` active) | Speedup vs Core AI |
 |---|---:|---:|---:|---:|
 | **Cold Start (Init / Weight Load)** | 15–53 s | **579 ms** (`mmap`: **2–10 ms**) | **606 ms** (`mmap`: **2.1 ms**) | **25–90× faster** |
-| **Full 22-Item Gate Suite + Probe (Cold)** | 144.95 s | **15.80 s** | **13.07 s** | **9.2–11.1× faster** |
+| **Full 22-Item Gate Suite + Probe (Cold)** | 144.95 s | **12.08 s** | **12.90 s** | **11.2–12.0× faster** |
 | **Text `S = 93` (warm)** | ~165 ms | **64.2 ms** | **63.9 ms** | **2.58× faster** |
 | **Text `S = 109` (warm p50)** | 165.4 ms (`6.0 dec/s`) | **80.6 ms** (`12.4 dec/s`) | **81.9 ms** (`12.2 dec/s`) | **2.05× faster** |
 | **Packed Batch Text (`20× S = 109`, `decideBatch`)** | 165.4 ms/dec (`6.0 dec/s`) | **63.0 ms/dec** (**15.86 dec/s**) | **63.3 ms/dec** (**15.79 dec/s**) | **2.62× faster** |
@@ -40,7 +40,7 @@ Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** infe
 
 | Gate | Scope | Metal Standard (`q4q8`) | Metal Compact (`q4_compact`) | Core AI Reference | Receipt |
 |---|---|---|---|---|---|
-| **M0 / M1 / XC** | Affine quant + 31 Swift kernel, hardening, occupancy, memory & M1–M6 profile tests | **31/31 Swift PASS** (`GDN 2.79e-9`, `GDN MPP 0.00e+00`, `FA2 LowReg 0.00e+00`, `Split-K 2.38e-7`, `NAX uint4b < 9.8e-4`, cross-chip `maxDP ≤ 4.3e-5`) | **Gate M0 PASS** (`dev 9/9`, `mean_raw_dp = 0.0049`) | 8/8 pytest + 6/6 Swift Host PASS | `work/gate_m0_affine_q4_all.json` |
+| **M0 / M1 / XC** | Affine quant + 34 Swift kernel, SDK, hardening, occupancy, memory & M1–M6 profile tests | **34/34 Swift PASS** (`GDN 3.03e-9`, `GDN MPP 0.00e+00`, `FA2 LowReg 0.00e+00`, `Split-K 2.38e-7`, `NAX uint4b < 9.8e-4`, cross-chip `maxDP ≤ 3.5e-5`) | **Gate M0 PASS** (`dev 9/9`, `mean_raw_dp = 0.0049`) | 12/12 pytest + 6/6 Swift Host PASS | `work/gate_m0_affine_q4_all.json` |
 | **G1 / M-G1** | 6-bucket Vision Tower vs HF FP32 | Worst img cos **`0.999971`**, worst row **`0.9973`**, `48.0 / 130.6 / 289.1 ms` | Shared identical FP16 vision tower | Worst img cos `1.000000` | `receipts/gate_metal_vision_g1.json` |
 | **G2 / M-G2** | Official H2O two-way startup probe | `sep = 0.2270`, `drift_raw = 0.0158`, `drift_yfr = 0.0167`, `repeat_bit_equal = true` | `sep = 0.2175`, `drift_raw = 0.0287`, `drift_yfr = 0.0349`, `repeat_bit_equal = true` | `sep = 0.2067`, `drift_raw = 0.0187` | `receipts/gate_metal_all.json` / `gate_metal_compact_all.json` |
 | **G3 / M-G3 (`dev`)** | 10 text + 16:9/9:16 + 4-image + 2,681-tok + IDK + escape | **`10/10`** argmax, mean `raw_dp = 0.0058` | **`10/10`** argmax, mean **`raw_dp = 0.0049`** | `10/10` argmax, mean `raw_dp = 0.0072` | `receipts/gate_metal_*all.json` |
@@ -79,6 +79,10 @@ let answers = try decider.decideWithPrefixBatch(session: session, questions: [
 
 // 3. Reusing the exact same GPU-resident `encoded` image buffer for Box localization (0 ms vision cost!)
 let box = try decider.localizeBox(instructions: "the blue Retry Payment button", encodedImage: encoded)
+
+// 4. Non-blocking Swift Concurrency (`*Async`) and explicit memory release for macOS apps
+let asyncResult = try await decider.decideAsync(type: .choice, stateText: "...", instructions: "...", options: [...])
+try decider.releaseTransientMemory(includeStatefulCaches: true)
 ```
 
 ## Build, Test & Benchmark CLI
@@ -87,7 +91,7 @@ let box = try decider.localizeBox(instructions: "the blue Retry Payment button",
 # Recompile Metal 4.0 + MPP shader library (macOS 26.2+) and verify M1..M6 offline translation
 ./swift/build_metallib.sh --verify-archs
 
-# Run all 31 Swift unit, kernel, hardening, occupancy, memory-budget & cross-chip parity tests
+# Run all 34 Swift unit, kernel, SDK, hardening, occupancy, memory-budget & cross-chip parity tests
 cd swift && swift test
 
 # Build release CLI and benchmark either bundle (optional --profile & --nax-mode flags)
@@ -106,11 +110,12 @@ swift build -c release
 
 ## Repository Layout
 
-- `swift/Sources/H2OLightningHost/` — Shared zero-dependency Swift host modules (`Qwen35Tokenizer`, `PromptContract`, `MRoPE`, `VisionBucket`, `ImagePreprocess`, `YFRCalibrator`, `BoxJSONGrammarFSM`).
-- `swift/Sources/H2OLightningMetal/` — Bare-metal Metal 4 + MPP inference engine (`MetalDeviceProfile`, `MetalWeightStore`, `MetalPipelineLibrary`, `MetalScratchArena`, `MetalVisionEncoder`, `H2OMetalDecider`), precompiled `Resources/H2OLightningShaders.metallib`, and MSL kernels (`Shaders/{QuantMatMul,GatedDeltaNet,FlashAttention,NormAndPreprocess}.metal`).
+- `swift/Sources/H2OLightningHost/` — Shared zero-dependency Swift host modules (`DecisionContract`, `Qwen35Tokenizer`, `PromptContract`, `MRoPE`, `VisionBucket`, `ImagePreprocess`, `YFRCalibrator`, `BoxJSONGrammarFSM`).
+- `swift/Sources/CH2OMetalShaderABI/` — Single-source-of-truth C/MSL shader parameter header (`H2OMetalShaderABI.h`) with compile-time size assertions, imported privately by `H2OLightningMetal`.
+- `swift/Sources/H2OLightningMetal/` — Bare-metal Metal 4 + MPP inference SDK (`H2OMetalDecider` split across 6 focused files, `MetalDeviceProfile`, `MetalWeightStore`, internal `MetalPipelineLibrary` / `MetalScratchArena` / `MetalVisionEncoder`), precompiled `Resources/H2OLightningShaders.metallib` + SHA-256 freshness manifest, and MSL 4.0 template kernels (`Shaders/{QuantMatMul,GatedDeltaNet,FlashAttention,NormAndPreprocess}.metal`).
 - `swift/Sources/H2OLightningCoreAI/` — Sibling Apple Core AI reference SDK (`@available(macOS 27.0, *)`, universal portable `.aimodel`).
-- `swift/Sources/H2OLightningCLI/` — Unified CLI supporting `--backend metal|coreai`, `--profile`, and `--nax-mode` for `probe`, `gate-g5`, and `bench`.
-- `scripts/pack_metal_weights.py` & `scripts/package_release.py` — Packs `h2o_lightning_4b_q4q8.h2ometal` / `h2o_lightning_4b_q4_compact.h2ometal` and assembles `exports/release/H2O-Lightning-4B-{Metal,Metal-Compact,CoreAI}-v2.0.3/` bundles with SHA256SUMS.
+- `swift/Sources/H2OLightningCLI/` — Unified `Codable` CLI supporting `--backend metal|coreai`, `--profile`, and `--nax-mode` for `probe`, `gate-g5`, and `bench`.
+- `src/h2o_coreai/quant_recipes.py`, `scripts/pack_metal_weights.py` & `scripts/package_release.py` — Shared quantization recipes, streaming low-RAM `.h2ometal` packer, and relative-symlink `exports/release/` bundle packager with SHA256SUMS.
 - `gates/` & `receipts/` — Authoritative BF16/FP32 oracle, affine quant gate (`quant_affine_eval.py`), end-to-end Metal gate (`gate_metal_all.py`), and JSON verification receipts.
 
 ## License

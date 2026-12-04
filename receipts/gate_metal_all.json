@@ -1,25 +1,42 @@
 {
   "backend": "metal",
   "weights": "exports/metal/h2o_lightning_4b_q4q8.h2ometal",
-  "init_ms": 569.53,
-  "mmap_ms": 2.15,
-  "wall_seconds_all_22_items": 15.8,
+  "weights_recipe": "affine_q4_q8_g32",
+  "gpu_profile": {
+    "decode_split_k": 4,
+    "default_initial_max_seq": 2048,
+    "device_name": "Apple M4 Max",
+    "gpu_tier": "dynamic_caching",
+    "low_reg_fallback": false,
+    "native_quant_mpp": false,
+    "nax_enabled": false,
+    "nax_mode": "auto",
+    "qmv_max_m": 4,
+    "scale_class": "max",
+    "working_set_gib": 107.5
+  },
+  "init_ms": 561.45,
+  "mmap_ms": 22.07,
+  "wall_seconds_all_22_items": 12.08,
   "repeat_bit_equal": true,
   "g2_probe": {
     "sep": 0.22698,
     "drift_raw": 0.015815,
+    "drift_one_way_raw": 0.035027,
     "drift_yfr": 0.016718,
     "passed": true
   },
   "splits": {
     "dev": {
       "decide_count": 10,
+      "expected_decide_count": 10,
       "argmax_matches": 10,
-      "mean_raw_dp": 0.005831,
+      "mean_raw_dp": 0.00583,
       "max_raw_dp": 0.023772,
-      "mean_yfr_dp": 0.005688,
+      "mean_yfr_dp": 0.005687,
       "max_yfr_dp": 0.034281,
       "box_count": 2,
+      "expected_box_count": 2,
       "box_all_valid_json": true,
       "box_mean_iou_vs_oracle": 0.977,
       "box_mean_iou_vs_gt": 0.9677,
@@ -31,8 +48,8 @@
           "match": true,
           "raw_dp": 0.0022905425406594127,
           "yfr_dp": 0.0014063747079081645,
-          "vision_ms": 0,
-          "backbone_ms": 107.27
+          "vision_ms": 0.0,
+          "backbone_ms": 91.31
         },
         {
           "id": "dev_t_noul_outage",
@@ -40,8 +57,8 @@
           "match": true,
           "raw_dp": 0.004359164069175803,
           "yfr_dp": 0.0,
-          "vision_ms": 0,
-          "backbone_ms": 80.09
+          "vision_ms": 0.0,
+          "backbone_ms": 80.66
         },
         {
           "id": "dev_t_score_urgency",
@@ -49,8 +66,8 @@
           "match": true,
           "raw_dp": 0.02377207160601358,
           "yfr_dp": 0.03428146063089338,
-          "vision_ms": 0,
-          "backbone_ms": 80.05
+          "vision_ms": 0.0,
+          "backbone_ms": 80.77
         },
         {
           "id": "dev_t_wide40",
@@ -58,8 +75,8 @@
           "match": true,
           "raw_dp": 0.003140493567005298,
           "yfr_dp": 0.005998802220935517,
-          "vision_ms": 0,
-          "backbone_ms": 347.69
+          "vision_ms": 0.0,
+          "backbone_ms": 351.96
         },
         {
           "id": "dev_t_idk_unanswerable",
@@ -67,17 +84,17 @@
           "match": true,
           "raw_dp": 0.004959583448613358,
           "yfr_dp": 0.0030029313747193115,
-          "vision_ms": 0,
-          "backbone_ms": 81.67
+          "vision_ms": 0.0,
+          "backbone_ms": 81.39
         },
         {
           "id": "dev_t_control_escape",
           "seq_len": 152,
           "match": true,
-          "raw_dp": 0.009248388154939446,
-          "yfr_dp": 0.009020076952761635,
-          "vision_ms": 0,
-          "backbone_ms": 103.07
+          "raw_dp": 0.009242609173916158,
+          "yfr_dp": 0.009013836591905376,
+          "vision_ms": 0.0,
+          "backbone_ms": 104.17
         },
         {
           "id": "dev_t_long_2k",
@@ -85,8 +102,8 @@
           "match": true,
           "raw_dp": 0.0005907127337887452,
           "yfr_dp": 2.5494470211495646e-05,
-          "vision_ms": 0,
-          "backbone_ms": 1503.05
+          "vision_ms": 0.0,
+          "backbone_ms": 1510.95
         },
         {
           "id": "dev_v_desktop_16x9",
@@ -94,8 +111,8 @@
           "match": true,
           "raw_dp": 0.001446275238082679,
           "yfr_dp": 0.000236154287974512,
-          "vision_ms": 130.24,
-          "backbone_ms": 353.24
+          "vision_ms": 130.5,
+          "backbone_ms": 357.11
         },
         {
           "id": "dev_v_receipt_9x16",
@@ -103,8 +120,8 @@
           "match": true,
           "raw_dp": 0.007141833586841839,
           "yfr_dp": 0.002224501117758848,
-          "vision_ms": 129.73,
-          "backbone_ms": 352.5
+          "vision_ms": 132.43,
+          "backbone_ms": 359.18
         },
         {
           "id": "dev_v_multi4_images",
@@ -112,8 +129,8 @@
           "match": true,
           "raw_dp": 0.0013578968771016525,
           "yfr_dp": 0.0006817374918608125,
-          "vision_ms": 192.61,
-          "backbone_ms": 493.61
+          "vision_ms": 194.46,
+          "backbone_ms": 505.84
         }
       ],
       "box_records": [
@@ -137,7 +154,7 @@
           "present": 0.9911,
           "oracle_present": 0.9935,
           "confidence": 0.9991,
-          "total_ms": 1943.19
+          "total_ms": 1105.97
         },
         {
           "id": "dev_box_receipt_badge",
@@ -159,18 +176,20 @@
           "present": 0.9825,
           "oracle_present": 0.9844,
           "confidence": 0.9985,
-          "total_ms": 1080.85
+          "total_ms": 1080.76
         }
       ]
     },
     "heldout": {
       "decide_count": 7,
+      "expected_decide_count": 7,
       "argmax_matches": 7,
       "mean_raw_dp": 0.003624,
       "max_raw_dp": 0.007448,
       "mean_yfr_dp": 0.002587,
       "max_yfr_dp": 0.005755,
       "box_count": 3,
+      "expected_box_count": 3,
       "box_all_valid_json": true,
       "box_mean_iou_vs_oracle": 0.99,
       "box_mean_iou_vs_gt": 0.9648,
@@ -182,8 +201,8 @@
           "match": true,
           "raw_dp": 0.00744776273435066,
           "yfr_dp": 0.003653540670503941,
-          "vision_ms": 0,
-          "backbone_ms": 102.67
+          "vision_ms": 0.0,
+          "backbone_ms": 108.06
         },
         {
           "id": "ho_t_noul_custom",
@@ -191,8 +210,8 @@
           "match": true,
           "raw_dp": 0.0013353171960436283,
           "yfr_dp": 0.001483867390050797,
-          "vision_ms": 0,
-          "backbone_ms": 64.16
+          "vision_ms": 0.0,
+          "backbone_ms": 65.9
         },
         {
           "id": "ho_t_score_risk",
@@ -200,8 +219,8 @@
           "match": true,
           "raw_dp": 0.004650722779164895,
           "yfr_dp": 0.005755206622762632,
-          "vision_ms": 0,
-          "backbone_ms": 80.46
+          "vision_ms": 0.0,
+          "backbone_ms": 80.56
         },
         {
           "id": "ho_t_math_logic",
@@ -209,8 +228,8 @@
           "match": true,
           "raw_dp": 0.004699226128467404,
           "yfr_dp": 0.0022595755663959993,
-          "vision_ms": 0,
-          "backbone_ms": 81.63
+          "vision_ms": 0.0,
+          "backbone_ms": 81.52
         },
         {
           "id": "ho_v_desktop_16x9",
@@ -218,8 +237,8 @@
           "match": true,
           "raw_dp": 0.0031927194171302853,
           "yfr_dp": 0.0010687310870639635,
-          "vision_ms": 129.84,
-          "backbone_ms": 349.18
+          "vision_ms": 130.41,
+          "backbone_ms": 361.85
         },
         {
           "id": "ho_v_invoice_9x16",
@@ -227,8 +246,8 @@
           "match": true,
           "raw_dp": 0.0030097478315528337,
           "yfr_dp": 0.0021407931389265666,
-          "vision_ms": 130.0,
-          "backbone_ms": 353.84
+          "vision_ms": 133.09,
+          "backbone_ms": 364.43
         },
         {
           "id": "ho_v_multi2_compare",
@@ -236,8 +255,8 @@
           "match": true,
           "raw_dp": 0.001033470189678698,
           "yfr_dp": 0.0017458182591909566,
-          "vision_ms": 95.72,
-          "backbone_ms": 283.27
+          "vision_ms": 97.3,
+          "backbone_ms": 294.05
         }
       ],
       "box_records": [
@@ -261,7 +280,7 @@
           "present": 0.9903,
           "oracle_present": 0.9934,
           "confidence": 0.9954,
-          "total_ms": 1063.89
+          "total_ms": 1096.46
         },
         {
           "id": "ho_box_refund_badge",
@@ -283,7 +302,7 @@
           "present": 0.9818,
           "oracle_present": 0.9842,
           "confidence": 0.9991,
-          "total_ms": 1071.72
+          "total_ms": 1098.17
         },
         {
           "id": "ho_box_absent_target",
@@ -305,7 +324,7 @@
           "present": 0.0431,
           "oracle_present": 0.0342,
           "confidence": 0.8953,
-          "total_ms": 621.06
+          "total_ms": 616.41
         }
       ]
     }
