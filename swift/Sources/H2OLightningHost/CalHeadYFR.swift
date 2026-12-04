@@ -64,7 +64,12 @@ public final class YFRCalibrator: Sendable {
             throw CalHeadError.invalidManifest("Unexpected calhead_4b_yfr.json format")
         }
 
-        let npzURL = modelDir.appendingPathComponent(weightsRel)
+        let baseDir = modelDir.standardizedFileURL.resolvingSymlinksInPath()
+        let basePrefix = baseDir.path.hasSuffix("/") ? baseDir.path : baseDir.path + "/"
+        let npzURL = modelDir.appendingPathComponent(weightsRel).standardizedFileURL.resolvingSymlinksInPath()
+        guard npzURL.path.hasPrefix(basePrefix) else {
+            throw CalHeadError.invalidManifest("Y_FR weights path '\(weightsRel)' escapes model directory")
+        }
         let npzData = try Data(contentsOf: npzURL)
         let digest = Insecure.MD5.hash(data: npzData).map { String(format: "%02x", $0) }.joined()
         if digest != expectedMD5 {
@@ -127,7 +132,9 @@ public final class YFRCalibrator: Sendable {
         for n in 0..<nNets {
             var layers = [LinearLayer]()
             for k in 0..<nLayers {
-                let wArr = arrays["net\(n)_W\(k)"]!
+                guard let wArr = arrays["net\(n)_W\(k)"], wArr.shape.count == 2 else {
+                    throw CalHeadError.invalidNPZ("Missing or malformed 2D array net\(n)_W\(k)")
+                }
                 let w = try reqFloat64("net\(n)_W\(k)")
                 let b = try reqFloat64("net\(n)_b\(k)")
                 layers.append(LinearLayer(outDim: wArr.shape[0], inDim: wArr.shape[1], weight: w, bias: b))
@@ -324,7 +331,9 @@ public final class YFRCalibrator: Sendable {
         for grp in labelTokenIdGroups {
             var gvals = [Double]()
             for tid in grp {
-                let row = idToRow[tid]!
+                guard let row = idToRow[tid], row >= 0, row < readoutLogits.count else {
+                    preconditionFailure("Token ID \(tid) missing from readoutLogits map (count=\(readoutLogits.count))")
+                }
                 let v = Double(readoutLogits[row])
                 gvals.append(v)
                 if v > maxVal { maxVal = v }
@@ -354,7 +363,8 @@ public final class YFRCalibrator: Sendable {
     }
 
     public static func toT1(_ p: [Double], temperature t: Double) -> [Double] {
-        let q = p.map { pow(max($0, 1e-300), t) }
+        let safeT = max(t, 1e-3)
+        let q = p.map { pow(max($0, 1e-300), safeT) }
         let s = q.reduce(0, +)
         return q.map { $0 / s }
     }

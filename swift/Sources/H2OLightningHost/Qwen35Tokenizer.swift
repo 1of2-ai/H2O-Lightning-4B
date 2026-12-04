@@ -21,6 +21,10 @@ public final class Qwen35Tokenizer: @unchecked Sendable {
     private let byteToUnicode: [String]
     private let unicodeToByte: [Character: UInt8]
     private var bpeCache: [String: [String]] = [:]
+    private var bpeCacheBytes: Int = 0
+    private static let maxBpeCacheEntries = 65_536
+    private static let maxBpeCacheBytes = 16 * 1024 * 1024
+    private static let maxCacheableTokenBytes = 256
     private let cacheLock = NSLock()
 
     public init(tokenizerJSONURL: URL) throws {
@@ -37,6 +41,9 @@ public final class Qwen35Tokenizer: @unchecked Sendable {
         var invMap = [Int: String](minimumCapacity: rawVocab.count + 32)
         for (k, v) in rawVocab {
             if let id = v as? Int {
+                guard id >= 0 else {
+                    throw TokenizerError.invalidJSON("Negative token ID \(id) for vocab token '\(k)'")
+                }
                 vMap[k] = id
                 invMap[id] = k
             }
@@ -46,6 +53,9 @@ public final class Qwen35Tokenizer: @unchecked Sendable {
         if let added = root["added_tokens"] as? [[String: Any]] {
             for item in added {
                 if let content = item["content"] as? String, let id = item["id"] as? Int {
+                    guard id >= 0 else {
+                        throw TokenizerError.invalidJSON("Negative added token ID \(id) for '\(content)'")
+                    }
                     aMap[content] = id
                     vMap[content] = id
                     invMap[id] = content
@@ -118,55 +128,135 @@ public final class Qwen35Tokenizer: @unchecked Sendable {
         return (b2u, u2b)
     }
 
-    private func bpe(_ token: String) -> [String] {
-        cacheLock.lock()
-        if let cached = bpeCache[token] {
-            cacheLock.unlock()
-            return cached
-        }
-        cacheLock.unlock()
+    private struct MergeEntry {
+        let rank: Int
+        let left: Int
+        let leftVer: Int
+        let rightVer: Int
 
-        var word = token.map { String($0) }
-        if word.count <= 1 {
-            return word
+        @inline(__always)
+        static func < (lhs: MergeEntry, rhs: MergeEntry) -> Bool {
+            lhs.rank != rhs.rank ? (lhs.rank < rhs.rank) : (lhs.left < rhs.left)
         }
+    }
 
-        while word.count > 1 {
-            var bestRank = Int.max
-            var bestIdx = -1
-            for i in 0..<(word.count - 1) {
-                let key = "\(word[i]) \(word[i + 1])"
-                if let rank = mergeRanks[key], rank < bestRank {
-                    bestRank = rank
-                    bestIdx = i
-                }
-            }
-            if bestIdx == -1 {
-                break
-            }
-            let first = word[bestIdx]
-            let second = word[bestIdx + 1]
-            let merged = first + second
-            var nextWord = [String]()
-            nextWord.reserveCapacity(word.count)
-            var i = 0
-            while i < word.count {
-                if i < word.count - 1 && word[i] == first && word[i + 1] == second {
-                    nextWord.append(merged)
-                    i += 2
+    private struct MinHeap {
+        var data: [MergeEntry] = []
+
+        mutating func reserveCapacity(_ n: Int) { data.reserveCapacity(n) }
+        var isEmpty: Bool { data.isEmpty }
+
+        mutating func push(_ entry: MergeEntry) {
+            data.append(entry)
+            var idx = data.count - 1
+            while idx > 0 {
+                let parent = (idx - 1) >> 1
+                if data[idx] < data[parent] {
+                    data.swapAt(idx, parent)
+                    idx = parent
                 } else {
-                    nextWord.append(word[i])
-                    i += 1
+                    break
                 }
             }
-            word = nextWord
         }
 
-        cacheLock.lock()
-        if bpeCache.count < 65_536 {
-            bpeCache[token] = word
+        mutating func pop() -> MergeEntry? {
+            guard !data.isEmpty else { return nil }
+            let top = data[0]
+            let last = data.removeLast()
+            if !data.isEmpty {
+                data[0] = last
+                var idx = 0
+                let n = data.count
+                while true {
+                    let l = (idx << 1) + 1
+                    let r = l + 1
+                    var smallest = idx
+                    if l < n && data[l] < data[smallest] { smallest = l }
+                    if r < n && data[r] < data[smallest] { smallest = r }
+                    if smallest == idx { break }
+                    data.swapAt(idx, smallest)
+                    idx = smallest
+                }
+            }
+            return top
         }
-        cacheLock.unlock()
+    }
+
+    private func bpe(_ token: String) -> [String] {
+        let cacheable = token.utf8.count <= Self.maxCacheableTokenBytes
+        if cacheable {
+            cacheLock.lock()
+            if let cached = bpeCache[token] {
+                cacheLock.unlock()
+                return cached
+            }
+            cacheLock.unlock()
+        }
+
+        var pieces = token.map { String($0) }
+        let n = pieces.count
+        if n <= 1 {
+            return pieces
+        }
+
+        // O(L log L) doubly-linked-list + min-heap BPE merge (exact tie-break on smallest left index).
+        var prev = Array(-1..<(n - 1))
+        var next = Array(1...n)
+        next[n - 1] = -1
+        var alive = [Bool](repeating: true, count: n)
+        var ver = [Int](repeating: 0, count: n)
+        var heap = MinHeap()
+        heap.reserveCapacity(n * 2)
+
+        for i in 0..<(n - 1) {
+            if let rank = mergeRanks["\(pieces[i]) \(pieces[i + 1])"] {
+                heap.push(MergeEntry(rank: rank, left: i, leftVer: 0, rightVer: 0))
+            }
+        }
+
+        while let top = heap.pop() {
+            let l = top.left
+            guard alive[l], ver[l] == top.leftVer else { continue }
+            let r = next[l]
+            guard r != -1, alive[r], ver[r] == top.rightVer else { continue }
+
+            pieces[l] += pieces[r]
+            ver[l] &+= 1
+            alive[r] = false
+            let nr = next[r]
+            next[l] = nr
+            if nr != -1 {
+                prev[nr] = l
+            }
+
+            let pl = prev[l]
+            if pl != -1, let rank = mergeRanks["\(pieces[pl]) \(pieces[l])"] {
+                heap.push(MergeEntry(rank: rank, left: pl, leftVer: ver[pl], rightVer: ver[l]))
+            }
+            if nr != -1, let rank = mergeRanks["\(pieces[l]) \(pieces[nr])"] {
+                heap.push(MergeEntry(rank: rank, left: l, leftVer: ver[l], rightVer: ver[nr]))
+            }
+        }
+
+        var word = [String]()
+        var cur = 0
+        while cur != -1 {
+            word.append(pieces[cur])
+            cur = next[cur]
+        }
+
+        if cacheable {
+            let estBytes = token.utf8.count + word.reduce(0) { $0 + $1.utf8.count + 16 } + 32
+            cacheLock.lock()
+            if bpeCache.count >= Self.maxBpeCacheEntries || (bpeCacheBytes + estBytes) > Self.maxBpeCacheBytes {
+                bpeCache.removeAll(keepingCapacity: true)
+                bpeCacheBytes = 0
+            }
+            bpeCache[token] = word
+            bpeCacheBytes += estBytes
+            cacheLock.unlock()
+        }
         return word
     }
 

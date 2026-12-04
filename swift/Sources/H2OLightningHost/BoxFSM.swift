@@ -218,14 +218,15 @@ public final class BoxJSONGrammarFSM: @unchecked Sendable {
         return (val * 1_000_000.0).rounded() / 1_000_000.0
     }
 
-    public static func parse(steps: [StepRecord], present: Double = 1.0) -> BoxResult {
+    public static func parse(steps: [StepRecord], present: Double = 1.0, calA: Double = calA, calB: Double = calB) -> BoxResult {
+        func round6(_ x: Double) -> Double { (x * 1_000_000.0).rounded() / 1_000_000.0 }
         let text = steps.map(\.tokenText).joined()
         let fallback = BoxResult(
             found: false,
             box: .init(left: 0, top: 0, right: 1, bottom: 1),
             confidence: 0,
             rawConfidence: 0,
-            present: present,
+            present: round6(present),
             rawText: text
         )
         let ns = text as NSString
@@ -291,11 +292,10 @@ public final class BoxJSONGrammarFSM: @unchecked Sendable {
             rawConf *= leadProb
         }
 
-        func round6(_ x: Double) -> Double { (x * 1_000_000.0).rounded() / 1_000_000.0 }
         return BoxResult(
             found: true,
             box: .init(left: round6(left), top: round6(top), right: round6(right), bottom: round6(bottom)),
-            confidence: plattCalibrate(rawConf),
+            confidence: plattCalibrate(rawConf, a: calA, b: calB),
             rawConfidence: round6(rawConf),
             present: round6(present),
             rawText: text

@@ -45,6 +45,10 @@ public struct VisionBucket: Sendable, Hashable, Codable {
         allBuckets.first { $0.name == name }
     }
 
+    public static func validated(_ bucket: VisionBucket) -> VisionBucket? {
+        allBuckets.first { $0 == bucket }
+    }
+
     public static func select(
         width: Int,
         height: Int,
@@ -245,22 +249,46 @@ public enum ImagePreprocess {
         return inter
     }
 
-    /// Decode an image file (PNG/JPEG/WebP/HEIC) into interleaved uint8 RGB `(pixels, width, height)`.
+    /// Decode an image file (PNG/JPEG/WebP/HEIC) into interleaved uint8 sRGB `(pixels, width, height)`
+    /// honoring EXIF orientation and preserving un-premultiplied RGB on transparent PNGs.
     public static func loadRGB(from url: URL) throws -> (rgb: [UInt8], width: Int, height: Int) {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(src, 0, nil)
         else {
             throw ImageError.cannotLoadImage(url.path)
         }
-        return try extractRGB(from: cgImage)
+        var orientation: UInt32 = 1
+        if let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+           let raw = props[kCGImagePropertyOrientation] as? NSNumber {
+            orientation = raw.uint32Value
+        }
+        return try extractRGB(from: cgImage, orientation: orientation)
     }
 
-    public static func extractRGB(from cgImage: CGImage) throws -> (rgb: [UInt8], width: Int, height: Int) {
-        let w = cgImage.width
-        let h = cgImage.height
+    public static func extractRGB(from cgImage: CGImage, orientation: UInt32 = 1) throws -> (rgb: [UInt8], width: Int, height: Int) {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else {
+            throw ImageError.cannotExtractRGB
+        }
+        let swapped = (orientation >= 5 && orientation <= 8)
+        let w = swapped ? srcH : srcW
+        let h = swapped ? srcW : srcH
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw ImageError.cannotExtractRGB
+        }
+        let hasAlpha: Bool
+        switch cgImage.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            hasAlpha = false
+        default:
+            hasAlpha = true
+        }
+        let alphaMode: CGImageAlphaInfo = hasAlpha ? .premultipliedLast : .noneSkipLast
+        let bitmapInfo = alphaMode.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
         guard let ctx = CGContext(
             data: &rgba,
             width: w,
@@ -272,12 +300,51 @@ public enum ImagePreprocess {
         ) else {
             throw ImageError.cannotExtractRGB
         }
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.interpolationQuality = .none
+        let wf = CGFloat(w)
+        let hf = CGFloat(h)
+        var transform = CGAffineTransform.identity
+        switch orientation {
+        case 2: // flip horizontal: (w - x, y)
+            transform = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: wf, ty: 0)
+        case 3: // rotate 180: (w - x, h - y)
+            transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: wf, ty: hf)
+        case 4: // flip vertical: (x, h - y)
+            transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: hf)
+        case 5: // transpose: (w - y, h - x)
+            transform = CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: wf, ty: hf)
+        case 6: // rotate 90 CW: (y, h - x)
+            transform = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: hf)
+        case 7: // transverse: (y, x)
+            transform = CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+        case 8: // rotate 90 CCW: (w - y, x)
+            transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: wf, ty: 0)
+        default:
+            break
+        }
+        ctx.concatenate(transform)
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: srcW, height: srcH))
+
         var rgb = [UInt8](repeating: 0, count: w * h * 3)
-        for i in 0..<(w * h) {
-            rgb[i * 3] = rgba[i * 4]
-            rgb[i * 3 + 1] = rgba[i * 4 + 1]
-            rgb[i * 3 + 2] = rgba[i * 4 + 2]
+        if hasAlpha {
+            for i in 0..<(w * h) {
+                let a = Int(rgba[i * 4 + 3])
+                if a == 255 || a == 0 {
+                    rgb[i * 3] = rgba[i * 4]
+                    rgb[i * 3 + 1] = rgba[i * 4 + 1]
+                    rgb[i * 3 + 2] = rgba[i * 4 + 2]
+                } else {
+                    rgb[i * 3] = UInt8(min(255, (Int(rgba[i * 4]) * 255 + a / 2) / a))
+                    rgb[i * 3 + 1] = UInt8(min(255, (Int(rgba[i * 4 + 1]) * 255 + a / 2) / a))
+                    rgb[i * 3 + 2] = UInt8(min(255, (Int(rgba[i * 4 + 2]) * 255 + a / 2) / a))
+                }
+            }
+        } else {
+            for i in 0..<(w * h) {
+                rgb[i * 3] = rgba[i * 4]
+                rgb[i * 3 + 1] = rgba[i * 4 + 1]
+                rgb[i * 3 + 2] = rgba[i * 4 + 2]
+            }
         }
         return (rgb, w, h)
     }
