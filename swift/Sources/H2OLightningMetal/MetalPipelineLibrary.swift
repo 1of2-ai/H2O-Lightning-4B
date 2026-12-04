@@ -2,14 +2,14 @@ import Foundation
 import Metal
 
 /// Precompiled Metal 4.0 + MPP compute pipeline table loaded from `H2OLightningShaders.metallib` (<10 ms).
-public final class MetalPipelineLibrary: @unchecked Sendable {
-    public enum PipelineError: Error, LocalizedError {
+internal final class MetalPipelineLibrary: @unchecked Sendable {
+    internal enum PipelineError: Error, LocalizedError {
         case metallibNotFound
         case missingFunction(String)
         case compilationFailed(String, String)
         case unsupportedSIMDWidth(String, Int)
 
-        public var errorDescription: String? {
+        internal var errorDescription: String? {
             switch self {
             case .metallibNotFound:
                 return "H2OLightningShaders.metallib not found in H2OLightningMetal bundle"
@@ -23,78 +23,137 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         }
     }
 
-    public let device: MTLDevice
-    public let library: MTLLibrary
+    internal let device: MTLDevice
+    internal let library: MTLLibrary
 
     // QuantMatMul.metal
-    public let gemmFP16MPP: MTLComputePipelineState
-    public let gemmFP16MPPM128: MTLComputePipelineState
-    public let gemmFP16NarrowMPP: MTLComputePipelineState
-    public let qmmInt8G32: MTLComputePipelineState
-    public let qmmInt8G32M128: MTLComputePipelineState
-    public let qmmInt8G32M32: MTLComputePipelineState
-    public let qmmInt8G32M16: MTLComputePipelineState
-    public let qmmUInt4G32: MTLComputePipelineState
-    public let qmmUInt4G32M128: MTLComputePipelineState
-    public let qmmUInt4G32M32: MTLComputePipelineState
-    public let qmmUInt4G32M16: MTLComputePipelineState
-    public let qmmSwiGLUInt8G32: MTLComputePipelineState
-    public let qmmSwiGLUInt8G32M128: MTLComputePipelineState
-    public let qmmSwiGLUInt8G32M32: MTLComputePipelineState
-    public let qmmSwiGLUInt8G32M16: MTLComputePipelineState
-    public let qmmSwiGLUUInt4G32: MTLComputePipelineState
-    public let qmmSwiGLUUInt4G32M128: MTLComputePipelineState
-    public let qmmSwiGLUUInt4G32M32: MTLComputePipelineState
-    public let qmmSwiGLUUInt4G32M16: MTLComputePipelineState
-    public let qmmInt8G32NAX: MTLComputePipelineState
-    public let qmmInt8G32NAXM128: MTLComputePipelineState
-    public let qmmUInt4G32NAX: MTLComputePipelineState
-    public let qmmUInt4G32NAXM128: MTLComputePipelineState
-    public let qmmSwiGLUInt8G32NAX: MTLComputePipelineState
-    public let qmmSwiGLUInt8G32NAXM128: MTLComputePipelineState
-    public let qmmSwiGLUUInt4G32NAX: MTLComputePipelineState
-    public let qmmSwiGLUUInt4G32NAXM128: MTLComputePipelineState
-    public let qmvInt8G32: MTLComputePipelineState
-    public let qmvUInt4G32: MTLComputePipelineState
-    public let qmvSwiGLUInt8G32: MTLComputePipelineState
-    public let qmvSwiGLUUInt4G32: MTLComputePipelineState
-    public let qmvFP16: MTLComputePipelineState
+    internal let gemmFP16MPP: MTLComputePipelineState
+    internal let gemmFP16MPPM128: MTLComputePipelineState
+    internal let gemmFP16NarrowMPP: MTLComputePipelineState
+    internal let qmmInt8G32: MTLComputePipelineState
+    internal let qmmInt8G32M128: MTLComputePipelineState
+    internal let qmmInt8G32M32: MTLComputePipelineState
+    internal let qmmInt8G32M16: MTLComputePipelineState
+    internal let qmmUInt4G32: MTLComputePipelineState
+    internal let qmmUInt4G32M128: MTLComputePipelineState
+    internal let qmmUInt4G32M32: MTLComputePipelineState
+    internal let qmmUInt4G32M16: MTLComputePipelineState
+    internal let qmmSwiGLUInt8G32: MTLComputePipelineState
+    internal let qmmSwiGLUInt8G32M128: MTLComputePipelineState
+    internal let qmmSwiGLUInt8G32M32: MTLComputePipelineState
+    internal let qmmSwiGLUInt8G32M16: MTLComputePipelineState
+    internal let qmmSwiGLUUInt4G32: MTLComputePipelineState
+    internal let qmmSwiGLUUInt4G32M128: MTLComputePipelineState
+    internal let qmmSwiGLUUInt4G32M32: MTLComputePipelineState
+    internal let qmmSwiGLUUInt4G32M16: MTLComputePipelineState
+    internal let qmmInt8G32NAX: MTLComputePipelineState
+    internal let qmmInt8G32NAXM128: MTLComputePipelineState
+    internal let qmmUInt4G32NAX: MTLComputePipelineState
+    internal let qmmUInt4G32NAXM128: MTLComputePipelineState
+    internal let qmmSwiGLUInt8G32NAX: MTLComputePipelineState
+    internal let qmmSwiGLUInt8G32NAXM128: MTLComputePipelineState
+    internal let qmmSwiGLUUInt4G32NAX: MTLComputePipelineState
+    internal let qmmSwiGLUUInt4G32NAXM128: MTLComputePipelineState
+    internal let qmvInt8G32: MTLComputePipelineState
+    internal let qmvUInt4G32: MTLComputePipelineState
+    internal let qmvSwiGLUInt8G32: MTLComputePipelineState
+    internal let qmvSwiGLUUInt4G32: MTLComputePipelineState
+    internal let qmvFP16: MTLComputePipelineState
 
     // GatedDeltaNet.metal
-    public let gdnConv1DSiLU: MTLComputePipelineState
-    public let gdnUpdateConvState: MTLComputePipelineState
-    public let gdnL2NormAndGates: MTLComputePipelineState
-    public let gdnChunkWYPrepare: MTLComputePipelineState
-    public let gdnChunkRecurrence: MTLComputePipelineState
-    public let gdnChunkWYPrepareMPP: MTLComputePipelineState
-    public let gdnChunkRecurrenceMPP: MTLComputePipelineState
-    public let gdnStepDecode: MTLComputePipelineState
-    public let gdnGatedRMSNorm: MTLComputePipelineState
+    internal let gdnConv1DSiLU: MTLComputePipelineState
+    internal let gdnUpdateConvState: MTLComputePipelineState
+    internal let gdnL2NormAndGates: MTLComputePipelineState
+    internal let gdnChunkWYPrepare: MTLComputePipelineState
+    internal let gdnChunkRecurrence: MTLComputePipelineState
+    internal let gdnChunkWYPrepareMPP: MTLComputePipelineState
+    internal let gdnChunkRecurrenceMPP: MTLComputePipelineState
+    internal let gdnStepDecode: MTLComputePipelineState
+    internal let gdnGatedRMSNorm: MTLComputePipelineState
 
     // FlashAttention.metal
-    public let attnQKNormMRoPEScatter: MTLComputePipelineState
-    public let flashAttn2Backbone: MTLComputePipelineState
-    public let flashAttn2BackboneLowReg: MTLComputePipelineState
-    public let flashAttnDecodeGQA: MTLComputePipelineState
-    public let flashAttnDecodeSplitKPart: MTLComputePipelineState
-    public let flashAttnDecodeSplitKReduce: MTLComputePipelineState
-    public let vitQKVRopeSplit: MTLComputePipelineState
-    public let flashAttn2VitMMA: MTLComputePipelineState
+    internal let attnQKNormMRoPEScatter: MTLComputePipelineState
+    internal let flashAttn2Backbone: MTLComputePipelineState
+    internal let flashAttn2BackboneLowReg: MTLComputePipelineState
+    internal let flashAttnDecodeGQA: MTLComputePipelineState
+    internal let flashAttnDecodeSplitKPart: MTLComputePipelineState
+    internal let flashAttnDecodeSplitKReduce: MTLComputePipelineState
+    internal let vitQKVRopeSplit: MTLComputePipelineState
+    internal let flashAttn2VitMMA: MTLComputePipelineState
 
     // NormAndPreprocess.metal
-    public let embedInt8Scatter: MTLComputePipelineState
-    public let fusedAddRMSNorm: MTLComputePipelineState
-    public let vitAddBilinearPosEmbed: MTLComputePipelineState
-    public let vitLayerNormFP32ToFP16: MTLComputePipelineState
-    public let bicubicHorizPillow: MTLComputePipelineState
-    public let bicubicVertPackPillow: MTLComputePipelineState
+    internal let embedInt8Scatter: MTLComputePipelineState
+    internal let fusedAddRMSNorm: MTLComputePipelineState
+    internal let vitAddBilinearPosEmbed: MTLComputePipelineState
+    internal let vitLayerNormFP32ToFP16: MTLComputePipelineState
+    internal let bicubicHorizPillow: MTLComputePipelineState
+    internal let bicubicVertPackPillow: MTLComputePipelineState
 
-    public init(device: MTLDevice) throws {
+    /// Safe `.metallib` lookup that never triggers SwiftPM's uncatchable `Bundle.module` `fatalError` on relocated binaries.
+    internal static func locateMetallibURL(explicitURL: URL? = nil) -> URL? {
+        let fm = FileManager.default
+        if let explicit = explicitURL {
+            return fm.fileExists(atPath: explicit.path) ? explicit : nil
+        }
+
+        let bundleNames = [
+            "H2OLightning_H2OLightningMetal.bundle",
+            "H2OLightningCoreAI_H2OLightningMetal.bundle",
+        ]
+        let selfBundle = Bundle(for: MetalPipelineLibrary.self)
+        let searchRoots: [URL] = [
+            Bundle.main.resourceURL,
+            Bundle.main.bundleURL,
+            selfBundle.resourceURL,
+            selfBundle.bundleURL,
+            Bundle.main.executableURL?.deletingLastPathComponent(),
+            selfBundle.executableURL?.deletingLastPathComponent(),
+        ].compactMap { $0 }
+
+        // 1. Search SwiftPM resource bundles in standard app & relocated CLI locations
+        for root in searchRoots {
+            for bundleName in bundleNames {
+                let bundleURL = root.appendingPathComponent(bundleName, isDirectory: true)
+                if let bundle = Bundle(url: bundleURL),
+                   let found = bundle.url(forResource: "H2OLightningShaders", withExtension: "metallib"),
+                   fm.fileExists(atPath: found.path) {
+                    return found
+                }
+                let nestedCandidates = [
+                    bundleURL.appendingPathComponent("Contents/Resources/H2OLightningShaders.metallib"),
+                    bundleURL.appendingPathComponent("H2OLightningShaders.metallib"),
+                ]
+                for candidate in nestedCandidates where fm.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+
+        // 2. Direct metallib inside main or framework bundle resources
+        for directRoot in [Bundle.main.resourceURL, selfBundle.resourceURL].compactMap({ $0 }) {
+            let direct = directRoot.appendingPathComponent("H2OLightningShaders.metallib")
+            if fm.fileExists(atPath: direct.path) {
+                return direct
+            }
+        }
+
+        // 3. Build-tree fallback relative to source file for `swift test` / local development
+        let devFallback = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/H2OLightningShaders.metallib")
+        if fm.fileExists(atPath: devFallback.path) {
+            return devFallback
+        }
+
+        return nil
+    }
+
+    internal init(device: MTLDevice, metallibURL: URL? = nil) throws {
         guard device.supportsFamily(.metal4) else {
             throw MetalDeviceProfile.ProfileError.metal4Unsupported(device.name)
         }
         self.device = device
-        guard let url = Bundle.module.url(forResource: "H2OLightningShaders", withExtension: "metallib") else {
+        guard let url = Self.locateMetallibURL(explicitURL: metallibURL) else {
             throw PipelineError.metallibNotFound
         }
         let lib = try device.makeLibrary(URL: url)
@@ -178,32 +237,32 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
 }
 
 // Shared C-ABI shader parameter structs (byte-exact mirror of MSL structs)
-public struct GemmParams: Sendable {
-    public var M: UInt32
-    public var N: UInt32
-    public var K: UInt32
-    public var epilogueMode: UInt32
-    public init(M: UInt32, N: UInt32, K: UInt32, epilogueMode: UInt32) {
+internal struct GemmParams: Sendable {
+    var M: UInt32
+    var N: UInt32
+    var K: UInt32
+    var epilogueMode: UInt32
+    init(M: UInt32, N: UInt32, K: UInt32, epilogueMode: UInt32) {
         self.M = M; self.N = N; self.K = K; self.epilogueMode = epilogueMode
     }
 }
 
-public struct QmmParams: Sendable {
-    public var M: UInt32
-    public var N: UInt32
-    public var K: UInt32
-    public var addResidual: UInt32
-    public init(M: UInt32, N: UInt32, K: UInt32, addResidual: UInt32 = 0) {
+internal struct QmmParams: Sendable {
+    var M: UInt32
+    var N: UInt32
+    var K: UInt32
+    var addResidual: UInt32
+    init(M: UInt32, N: UInt32, K: UInt32, addResidual: UInt32 = 0) {
         self.M = M; self.N = N; self.K = K; self.addResidual = addResidual
     }
 }
 
-public struct GdnParams: Sendable {
-    public var S: UInt32
-    public var useCache: UInt32
-    public var numChunks: UInt32
-    public var convStride: UInt32
-    public init(S: UInt32, useCache: UInt32 = 0, convStride: UInt32 = 8192) {
+internal struct GdnParams: Sendable {
+    var S: UInt32
+    var useCache: UInt32
+    var numChunks: UInt32
+    var convStride: UInt32
+    init(S: UInt32, useCache: UInt32 = 0, convStride: UInt32 = 8192) {
         self.S = S
         self.useCache = useCache
         self.numChunks = (S + 63) / 64
@@ -211,77 +270,77 @@ public struct GdnParams: Sendable {
     }
 }
 
-public struct AttnParams: Sendable {
-    public var S: UInt32
-    public var kvLen: UInt32
-    public var kvStride: UInt32
-    public var cacheOffset: UInt32
-    public var isBidirectional: UInt32
-    public var lastTokenOnly: UInt32
-    public var rmsEps: Float
-    public var splitK: UInt32
-    public init(S: UInt32, kvLen: UInt32, kvStride: UInt32, cacheOffset: UInt32 = 0, isBidirectional: UInt32 = 1, lastTokenOnly: UInt32 = 0, rmsEps: Float = 1e-6, splitK: UInt32 = 1) {
+internal struct AttnParams: Sendable {
+    var S: UInt32
+    var kvLen: UInt32
+    var kvStride: UInt32
+    var cacheOffset: UInt32
+    var isBidirectional: UInt32
+    var lastTokenOnly: UInt32
+    var rmsEps: Float
+    var splitK: UInt32
+    init(S: UInt32, kvLen: UInt32, kvStride: UInt32, cacheOffset: UInt32 = 0, isBidirectional: UInt32 = 1, lastTokenOnly: UInt32 = 0, rmsEps: Float = 1e-6, splitK: UInt32 = 1) {
         self.S = S; self.kvLen = kvLen; self.kvStride = kvStride; self.cacheOffset = cacheOffset
         self.isBidirectional = isBidirectional; self.lastTokenOnly = lastTokenOnly; self.rmsEps = rmsEps
         self.splitK = splitK
     }
 }
 
-public struct VitAttnParams: Sendable {
-    public var N: UInt32
-    public var numHeads: UInt32
-    public var headDim: UInt32
-    public init(N: UInt32, numHeads: UInt32 = 16, headDim: UInt32 = 64) {
+internal struct VitAttnParams: Sendable {
+    var N: UInt32
+    var numHeads: UInt32
+    var headDim: UInt32
+    init(N: UInt32, numHeads: UInt32 = 16, headDim: UInt32 = 64) {
         self.N = N; self.numHeads = numHeads; self.headDim = headDim
     }
 }
 
-public struct EmbedParams: Sendable {
-    public var S: UInt32
-    public var H: UInt32
-    public init(S: UInt32, H: UInt32 = 2560) {
+internal struct EmbedParams: Sendable {
+    var S: UInt32
+    var H: UInt32
+    init(S: UInt32, H: UInt32 = 2560) {
         self.S = S; self.H = H
     }
 }
 
-public struct RmsNormParams: Sendable {
-    public var S: UInt32
-    public var H: UInt32
-    public var addDelta: UInt32
-    public var tapIndex: Int32
-    public var lastTokenOnly: UInt32
-    public var eps: Float
-    public init(S: UInt32, H: UInt32 = 2560, addDelta: UInt32 = 0, tapIndex: Int32 = -1, lastTokenOnly: UInt32 = 0, eps: Float = 1e-6) {
+internal struct RmsNormParams: Sendable {
+    var S: UInt32
+    var H: UInt32
+    var addDelta: UInt32
+    var tapIndex: Int32
+    var lastTokenOnly: UInt32
+    var eps: Float
+    init(S: UInt32, H: UInt32 = 2560, addDelta: UInt32 = 0, tapIndex: Int32 = -1, lastTokenOnly: UInt32 = 0, eps: Float = 1e-6) {
         self.S = S; self.H = H; self.addDelta = addDelta
         self.tapIndex = tapIndex; self.lastTokenOnly = lastTokenOnly; self.eps = eps
     }
 }
 
-public struct VitPosParams: Sendable {
-    public var N: UInt32
-    public var dim: UInt32
-    public init(N: UInt32, dim: UInt32 = 1024) {
+internal struct VitPosParams: Sendable {
+    var N: UInt32
+    var dim: UInt32
+    init(N: UInt32, dim: UInt32 = 1024) {
         self.N = N; self.dim = dim
     }
 }
 
-public struct VitLNParams: Sendable {
-    public var N: UInt32
-    public var dim: UInt32
-    public var eps: Float
-    public init(N: UInt32, dim: UInt32 = 1024, eps: Float = 1e-6) {
+internal struct VitLNParams: Sendable {
+    var N: UInt32
+    var dim: UInt32
+    var eps: Float
+    init(N: UInt32, dim: UInt32 = 1024, eps: Float = 1e-6) {
         self.N = N; self.dim = dim; self.eps = eps
     }
 }
 
-public struct BicubicPassParams: Sendable {
-    public var inSize: UInt32
-    public var outSize: UInt32
-    public var otherDim: UInt32
-    public var ksize: UInt32
-    public var patchW: UInt32
-    public var patchH: UInt32
-    public init(inSize: UInt32, outSize: UInt32, otherDim: UInt32, ksize: UInt32, patchW: UInt32, patchH: UInt32) {
+internal struct BicubicPassParams: Sendable {
+    var inSize: UInt32
+    var outSize: UInt32
+    var otherDim: UInt32
+    var ksize: UInt32
+    var patchW: UInt32
+    var patchH: UInt32
+    init(inSize: UInt32, outSize: UInt32, otherDim: UInt32, ksize: UInt32, patchW: UInt32, patchH: UInt32) {
         self.inSize = inSize; self.outSize = outSize; self.otherDim = otherDim
         self.ksize = ksize; self.patchW = patchW; self.patchH = patchH
     }

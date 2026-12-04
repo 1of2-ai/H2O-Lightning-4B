@@ -119,11 +119,31 @@ public final class H2OMetalDecider: @unchecked Sendable {
         let mlpDown: QuantWeight
     }
 
+    /// Lightweight snapshot of GPU memory held by this engine instance.
+    public struct MemoryUsage: Sendable, Codable, Equatable {
+        public let weightsMappedBytes: Int
+        public let arenaScratchBytes: Int
+        public let visionScratchBytes: Int
+        public let statefulCachesAllocated: Bool
+
+        public init(
+            weightsMappedBytes: Int,
+            arenaScratchBytes: Int,
+            visionScratchBytes: Int,
+            statefulCachesAllocated: Bool
+        ) {
+            self.weightsMappedBytes = weightsMappedBytes
+            self.arenaScratchBytes = arenaScratchBytes
+            self.visionScratchBytes = visionScratchBytes
+            self.statefulCachesAllocated = statefulCachesAllocated
+        }
+    }
+
     public let device: MTLDevice
     public let profile: MetalDeviceProfile
     internal let queue: MTLCommandQueue
     public let store: MetalWeightStore
-    public let pipelines: MetalPipelineLibrary
+    internal let pipelines: MetalPipelineLibrary
     internal let visionEncoder: MetalVisionEncoder
     internal let arena: MetalScratchArena
     public let tokenizer: Qwen35Tokenizer
@@ -135,6 +155,20 @@ public final class H2OMetalDecider: @unchecked Sendable {
     public var arenaAllocatedBytes: Int { arena.allocatedBytes }
     /// Thread-safe snapshot of currently allocated vision encoder scratch bytes.
     public var visionScratchBytes: Int { visionEncoder.allocatedScratchBytes }
+    /// Thread-safe snapshot of mapped weights, scratch buffers, and stateful cache allocation state.
+    public var memoryUsage: MemoryUsage {
+        let m = arena.memoryMetrics
+        return MemoryUsage(
+            weightsMappedBytes: store.fileSize,
+            arenaScratchBytes: m.allocatedBytes,
+            visionScratchBytes: visionEncoder.allocatedScratchBytes,
+            statefulCachesAllocated: m.hasStatefulCaches
+        )
+    }
+    /// Quantization recipe recorded in the loaded `.h2ometal` archive.
+    public var weightsRecipe: String { store.manifest.recipe }
+    /// Time in seconds spent mapping and validating the `.h2ometal` weight archive.
+    public var weightsLoadSeconds: Double { store.loadSeconds }
 
     private let gpuGate = GPUExecutionGate()
     private let embedQOff: Int
@@ -152,7 +186,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
         initialMaxSeq: Int? = nil,
         boxCtx: Int = 4096,
         profile overrideProfile: MetalDeviceProfile? = nil,
-        naxMode: MetalDeviceProfile.NAXKernelMode = .auto
+        naxMode: MetalDeviceProfile.NAXKernelMode = .auto,
+        metallibURL: URL? = nil
     ) throws {
         guard let dev = MTLCreateSystemDefaultDevice(), let q = dev.makeCommandQueue() else {
             throw EngineError.noMetalDevice
@@ -201,7 +236,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             throw EngineError.invalidManifestGeometry("readout vocab=\(m.readoutVocabSize) padded=\(m.readoutPaddedSize) out of bounds (<= 288)")
         }
 
-        self.pipelines = try MetalPipelineLibrary(device: dev)
+        self.pipelines = try MetalPipelineLibrary(device: dev, metallibURL: metallibURL)
         self.visionEncoder = try MetalVisionEncoder(device: dev, queue: q, store: store, pipelines: pipelines, profile: activeProfile)
         self.arena = try MetalScratchArena(
             device: dev,
@@ -305,7 +340,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
         initialMaxSeq: Int? = nil,
         boxCtx: Int = 4096,
         profile: MetalDeviceProfile? = nil,
-        naxMode: MetalDeviceProfile.NAXKernelMode = .auto
+        naxMode: MetalDeviceProfile.NAXKernelMode = .auto,
+        metallibURL: URL? = nil
     ) throws {
         let q4q8 = bundleDir.appendingPathComponent("h2o_lightning_4b_q4q8.h2ometal")
         let compact = bundleDir.appendingPathComponent("h2o_lightning_4b_q4_compact.h2ometal")
@@ -316,8 +352,19 @@ public final class H2OMetalDecider: @unchecked Sendable {
             initialMaxSeq: initialMaxSeq,
             boxCtx: boxCtx,
             profile: profile,
-            naxMode: naxMode
+            naxMode: naxMode,
+            metallibURL: metallibURL
         )
+    }
+
+    /// Explicitly release transient backbone & vision GPU scratch buffers (and optionally the 177.5 MiB
+    /// stateful KV/GDN caches, which are lazily recreated on the next `makePrefixSession` or `localizeBox` call).
+    /// Safe to invoke from macOS memory-pressure handlers; executes atomically under the internal FIFO GPU gate.
+    public func releaseTransientMemory(includeStatefulCaches: Bool = false) throws {
+        try gpuGate.withLockSync {
+            try arena.releaseTransientMemory(includeStatefulCaches: includeStatefulCaches)
+            visionEncoder.releaseScratchMemory()
+        }
     }
 
     // MARK: - Validation & Command Buffer Helpers
@@ -408,6 +455,15 @@ public final class H2OMetalDecider: @unchecked Sendable {
     public func encodeImage(_ input: ImageInput, preferHighRes: Bool = false) throws -> EncodedImageBuffer {
         try gpuGate.withLockSync {
             try encodeImageLocked(input, preferHighRes: preferHighRes)
+        }
+    }
+
+    /// Non-blocking Swift Concurrency variant of `encodeImage` that awaits GPU completion without blocking cooperative threads.
+    public func encodeImageAsync(_ input: ImageInput, preferHighRes: Bool = false) async throws -> EncodedImageBuffer {
+        try Task.checkCancellation()
+        return try await gpuGate.withLockAsync {
+            try Task.checkCancellation()
+            return try await encodeImageAsyncLocked(input, preferHighRes: preferHighRes)
         }
     }
 
@@ -1082,6 +1138,94 @@ public final class H2OMetalDecider: @unchecked Sendable {
         )
     }
 
+    /// Non-blocking Swift Concurrency variant of `decide` that never blocks Swift's cooperative thread pool.
+    public func decideAsync(
+        type qtype: QuestionType,
+        stateText: String,
+        instructions: String,
+        options: [OptionItem],
+        images: [ImageInput] = [],
+        encodedImages preEncoded: [EncodedImageBuffer]? = nil,
+        bidirectional: Bool = true,
+        useCalibrator: Bool = true,
+        applyIDK: Bool = false,
+        applyFloor: Bool = true,
+        trim: Bool = true,
+        preferHighRes: Bool = false
+    ) async throws -> DecideResult {
+        try Task.checkCancellation()
+        try validateOptions(options, type: qtype)
+
+        var encImgs = [EncodedImageBuffer]()
+        var visionMs = 0.0
+        if let pre = preEncoded, !pre.isEmpty {
+            try validateEncodedImages(pre)
+            encImgs = pre
+        } else if !images.isEmpty {
+            try await gpuGate.withLockAsync {
+                for img in images {
+                    try Task.checkCancellation()
+                    let ei = try await encodeImageAsyncLocked(img, preferHighRes: preferHighRes)
+                    encImgs.append(ei)
+                    visionMs += ei.gpuMs
+                }
+            }
+        }
+        let imgGrids = encImgs.map(\.gridTHW)
+
+        var names = options.map(\.name)
+        var descs = options.map(\.description)
+        let labels = serveConfig.wideLabels.map(\.label)
+        let userTurn = PromptContract.buildUserTurn(
+            stateText: stateText,
+            instructions: instructions,
+            optionDescriptions: descs,
+            wideLabels: labels,
+            trim: trim,
+            ask: serveConfig.ask
+        )
+        let chat = PromptContract.buildChatText(
+            system: serveConfig.systemOverride,
+            userText: userTurn,
+            numImages: encImgs.count,
+            quote: true
+        )
+        let (ids, mmTypes) = PromptContract.encodeMultimodalPrompt(
+            chatText: chat, tokenizer: tokenizer, imageGridsTHW: imgGrids
+        )
+        let (pT, pH, pW, _) = MRoPE.computePositions(mmTokenTypeIds: mmTypes, imageGridsTHW: imgGrids)
+        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
+
+        try Task.checkCancellation()
+        let (backboneMs, logits, aux): (Double, [Float], [Float16]) = try await gpuGate.withLockAsync {
+            try Task.checkCancellation()
+            defer { try? arena.shrinkToBaselineIfNeeded() }
+            let cb = try makeCommandBuffer(stage: "decideAsync")
+            try encodeBackboneForward(
+                commandBuffer: cb,
+                inputIds: ids,
+                encodedImages: encImgs,
+                cos16: cos16,
+                sin16: sin16,
+                bidirectional: bidirectional,
+                useCache: false,
+                cacheOffset: 0,
+                computeReadout: true,
+                pruneLastLayer: true
+            )
+            let ms = try await commitAndAwaitCheck(cb, stage: "decideAsync")
+            let (l, a) = readLogitsAndAux()
+            return (ms, l, a)
+        }
+
+        return formatDecision(
+            qtype: qtype, names: &names, descs: &descs, logits: logits, aux: aux,
+            seqLen: ids.count, isImage: !encImgs.isEmpty,
+            visionMs: visionMs, backboneMs: backboneMs,
+            useCalibrator: useCalibrator, applyIDK: applyIDK, applyFloor: applyFloor
+        )
+    }
+
     // MARK: - Throughput Multiplier: One-Way Cached Prefix Session (~15-22 ms / follow-up question!)
 
     private func buildPrefixSuffixText(
@@ -1212,6 +1356,97 @@ public final class H2OMetalDecider: @unchecked Sendable {
         }
     }
 
+    /// Non-blocking Swift Concurrency variant of `makePrefixSession`.
+    public func makePrefixSessionAsync(
+        stateText: String,
+        images: [ImageInput] = [],
+        encodedImages preEncoded: [EncodedImageBuffer]? = nil,
+        trim: Bool = true,
+        preferHighRes: Bool = false
+    ) async throws -> PrefixSession {
+        try Task.checkCancellation()
+        var encImgs = [EncodedImageBuffer]()
+        if let pre = preEncoded, !pre.isEmpty {
+            try validateEncodedImages(pre)
+            encImgs = pre
+        } else if !images.isEmpty {
+            try await gpuGate.withLockAsync {
+                for img in images {
+                    try Task.checkCancellation()
+                    encImgs.append(try await encodeImageAsyncLocked(img, preferHighRes: preferHighRes))
+                }
+            }
+        }
+        let imgGrids = encImgs.map(\.gridTHW)
+
+        let trimmedState = PromptContract.rstrip(stateText).trimmingCharacters(in: .whitespacesAndNewlines)
+        let visionSlots = String(repeating: PromptContract.visionSlot, count: encImgs.count)
+        let escapedState = PromptContract.quoteControls(trimmedState)
+        let sysPart = serveConfig.systemOverride.map { "<|im_start|>system\n\($0.trimmingCharacters(in: .whitespacesAndNewlines))<|im_end|>\n" } ?? ""
+        let hasState = !escapedState.isEmpty
+        let stateBlock = hasState ? "\(escapedState)\n\n" : ""
+        let prefixText = "\(sysPart)<|im_start|>user\n\(visionSlots)\(stateBlock)"
+        let (ids, mmTypes) = PromptContract.encodeMultimodalPrompt(
+            chatText: prefixText, tokenizer: tokenizer, imageGridsTHW: imgGrids
+        )
+        guard ids.count <= arena.boxCtx else {
+            throw EngineError.contextLengthExceeded(needed: ids.count, max: arena.boxCtx)
+        }
+        let (pT, pH, pW, nextPos) = MRoPE.computePositions(mmTokenTypeIds: mmTypes, imageGridsTHW: imgGrids)
+        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
+
+        try Task.checkCancellation()
+        return try await gpuGate.withLockAsync {
+            try Task.checkCancellation()
+            defer { try? arena.shrinkToBaselineIfNeeded() }
+            let cb = try makeCommandBuffer(stage: "makePrefixSessionAsync")
+            let caches = try arena.ensureStatefulCaches()
+            try arena.zeroCaches(commandBuffer: cb)
+            try encodeBackboneForward(
+                commandBuffer: cb,
+                inputIds: ids,
+                encodedImages: encImgs,
+                cos16: cos16,
+                sin16: sin16,
+                bidirectional: false,
+                useCache: true,
+                cacheOffset: 0,
+                computeReadout: false
+            )
+
+            let kvHeadBytes = ids.count * 256 * 2
+            let kSnap = try makePrivateBuffer(length: 8 * 4 * kvHeadBytes, name: "prefixSession.kSnap")
+            let vSnap = try makePrivateBuffer(length: 8 * 4 * kvHeadBytes, name: "prefixSession.vSnap")
+            let cSnap = try makePrivateBuffer(length: caches.convStates.length, name: "prefixSession.cSnap")
+            let rSnap = try makePrivateBuffer(length: caches.recStates.length, name: "prefixSession.rSnap")
+            let headStride = arena.boxCtx * 256 * 2
+            guard let blit = cb.makeBlitCommandEncoder() else {
+                throw EngineError.allocationFailed(name: "MTLBlitCommandEncoder(prefixSnapshot)", bytes: 0)
+            }
+            if kvHeadBytes > 0 {
+                for l in 0..<8 {
+                    let lOff = l * arena.kLayerStride
+                    for h in 0..<4 {
+                        let srcOff = lOff + h * headStride
+                        let dstOff = (l * 4 + h) * kvHeadBytes
+                        blit.copy(from: caches.kCache, sourceOffset: srcOff, to: kSnap, destinationOffset: dstOff, size: kvHeadBytes)
+                        blit.copy(from: caches.vCache, sourceOffset: srcOff, to: vSnap, destinationOffset: dstOff, size: kvHeadBytes)
+                    }
+                }
+            }
+            blit.copy(from: caches.convStates, sourceOffset: 0, to: cSnap, destinationOffset: 0, size: caches.convStates.length)
+            blit.copy(from: caches.recStates, sourceOffset: 0, to: rSnap, destinationOffset: 0, size: caches.recStates.length)
+            blit.endEncoding()
+
+            let gpuMs = try await commitAndAwaitCheck(cb, stage: "makePrefixSessionAsync")
+            return PrefixSession(
+                kCache: kSnap, vCache: vSnap, convStates: cSnap, recStates: rSnap,
+                prefixLen: ids.count, nextPosStart: nextPos, isImage: !encImgs.isEmpty, prefixGpuMs: gpuMs,
+                hasStateText: hasState, defaultTrim: trim, deviceRegistryID: device.registryID, boxCtx: arena.boxCtx
+            )
+        }
+    }
+
     public func decideWithPrefix(
         session: PrefixSession,
         type qtype: QuestionType,
@@ -1277,6 +1512,82 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 let (l, a) = readLogitsAndAux()
                 return (ms, l, a)
             }
+        }
+
+        return formatDecision(
+            qtype: qtype, names: &names, descs: &descs, logits: logits, aux: aux,
+            seqLen: session.prefixLen + ids.count, isImage: session.isImage,
+            visionMs: 0.0, backboneMs: backboneMs,
+            useCalibrator: useCalibrator, applyIDK: applyIDK, applyFloor: applyFloor
+        )
+    }
+
+    /// Non-blocking Swift Concurrency variant of `decideWithPrefix`.
+    public func decideWithPrefixAsync(
+        session: PrefixSession,
+        type qtype: QuestionType,
+        instructions: String,
+        options: [OptionItem],
+        useCalibrator: Bool = true,
+        applyIDK: Bool = false,
+        applyFloor: Bool = true,
+        trim: Bool? = nil
+    ) async throws -> DecideResult {
+        try Task.checkCancellation()
+        try validateOptions(options, type: qtype)
+        let effectiveTrim = trim ?? session.defaultTrim
+
+        var names = options.map(\.name)
+        var descs = options.map(\.description)
+        let suffixText = buildPrefixSuffixText(
+            session: session, instructions: instructions, optionDescriptions: descs, trim: effectiveTrim
+        )
+        let (ids, _) = PromptContract.encodeMultimodalPrompt(chatText: suffixText, tokenizer: tokenizer, imageGridsTHW: [])
+        try validateSession(session, suffixLen: ids.count)
+
+        let pos = (0..<ids.count).map { session.nextPosStart + $0 }
+        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pos, posH: pos, posW: pos)
+
+        try Task.checkCancellation()
+        let (backboneMs, logits, aux): (Double, [Float], [Float16]) = try await gpuGate.withLockAsync {
+            try Task.checkCancellation()
+            defer { try? arena.shrinkToBaselineIfNeeded() }
+            let cb = try makeCommandBuffer(stage: "decideWithPrefixAsync")
+            let caches = try arena.ensureStatefulCaches()
+            let kvHeadBytes = session.prefixLen * 256 * 2
+            let headStride = arena.boxCtx * 256 * 2
+            if kvHeadBytes > 0 {
+                guard let blit = cb.makeBlitCommandEncoder() else {
+                    throw EngineError.allocationFailed(name: "MTLBlitCommandEncoder(prefixRestore)", bytes: 0)
+                }
+                for l in 0..<8 {
+                    let lOff = l * arena.kLayerStride
+                    for h in 0..<4 {
+                        let srcOff = (l * 4 + h) * kvHeadBytes
+                        let dstOff = lOff + h * headStride
+                        blit.copy(from: session.kCache, sourceOffset: srcOff, to: caches.kCache, destinationOffset: dstOff, size: kvHeadBytes)
+                        blit.copy(from: session.vCache, sourceOffset: srcOff, to: caches.vCache, destinationOffset: dstOff, size: kvHeadBytes)
+                    }
+                }
+                blit.endEncoding()
+            }
+
+            try encodeBackboneForward(
+                commandBuffer: cb,
+                inputIds: ids,
+                encodedImages: [],
+                cos16: cos16,
+                sin16: sin16,
+                bidirectional: false,
+                useCache: true,
+                cacheOffset: session.prefixLen,
+                computeReadout: true,
+                pruneLastLayer: true,
+                readOnlyGdnSession: session
+            )
+            let ms = try await commitAndAwaitCheck(cb, stage: "decideWithPrefixAsync")
+            let (l, a) = readLogitsAndAux()
+            return (ms, l, a)
         }
 
         return formatDecision(
@@ -1421,6 +1732,145 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 _ = try commitAndCheck(cbP, stage: "localizeBox.present")
                 return readLogitsAndAux().logits
             }
+            return (decodedSteps, presentLogits)
+        }
+
+        let pLps = YFRCalibrator.logitsToOptionLogprobs(
+            readoutLogits: pLogits,
+            labelTokenIdGroups: [serveConfig.wideLabels[0].tokenIds, serveConfig.wideLabels[1].tokenIds],
+            idToRow: serveConfig.idToRow
+        )
+        let pYes = YFRCalibrator.probabilities(logprobs: pLps, temperature: 1.0)[0]
+        return BoxJSONGrammarFSM.parse(steps: steps, present: pYes, calA: serveConfig.boxCalA, calB: serveConfig.boxCalB)
+    }
+
+    /// Non-blocking Swift Concurrency variant of `localizeBox`.
+    public func localizeBoxAsync(
+        instructions: String,
+        image: ImageInput? = nil,
+        encodedImage preEncoded: EncodedImageBuffer? = nil,
+        preferHighRes: Bool = false
+    ) async throws -> BoxResult {
+        try Task.checkCancellation()
+        let encImg: EncodedImageBuffer
+        if let pre = preEncoded {
+            try validateEncodedImages([pre])
+            encImg = pre
+        } else if let img = image {
+            encImg = try await gpuGate.withLockAsync {
+                try Task.checkCancellation()
+                return try await encodeImageAsyncLocked(img, preferHighRes: preferHighRes)
+            }
+        } else {
+            throw EngineError.missingImage
+        }
+
+        let chat = BoxJSONGrammarFSM.buildGroundingChatText(instructions: instructions, numImages: 1)
+        let (ids, mmTypes) = PromptContract.encodeMultimodalPrompt(
+            chatText: chat, tokenizer: tokenizer, imageGridsTHW: [encImg.gridTHW]
+        )
+        guard ids.count <= arena.boxCtx else {
+            throw EngineError.contextLengthExceeded(needed: ids.count, max: arena.boxCtx)
+        }
+        let (pT, pH, pW, nextPosStart) = MRoPE.computePositions(mmTokenTypeIds: mmTypes, imageGridsTHW: [encImg.gridTHW])
+        let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
+
+        let presUser = PromptContract.buildUserTurn(
+            stateText: "",
+            instructions: BoxJSONGrammarFSM.boxPresentQuestion(for: instructions),
+            optionDescriptions: ["yes", "no"],
+            wideLabels: serveConfig.wideLabels.map(\.label),
+            trim: true,
+            ask: serveConfig.ask
+        )
+        let presChat = PromptContract.buildChatText(
+            system: serveConfig.systemOverride, userText: presUser, numImages: 1, quote: true
+        )
+        let (pIds, pMM) = PromptContract.encodeMultimodalPrompt(
+            chatText: presChat, tokenizer: tokenizer, imageGridsTHW: [encImg.gridTHW]
+        )
+        let (ppT, ppH, ppW, _) = MRoPE.computePositions(mmTokenTypeIds: pMM, imageGridsTHW: [encImg.gridTHW])
+        let (pCos, pSin) = MRoPE.computeCosSinFloat16(posT: ppT, posH: ppH, posW: ppW)
+
+        let fsm = BoxJSONGrammarFSM(readoutTokenIds: serveConfig.readoutTokenIds, tokenizer: tokenizer)
+
+        try Task.checkCancellation()
+        let (steps, pLogits): ([BoxJSONGrammarFSM.StepRecord], [Float]) = try await gpuGate.withLockAsync {
+            try Task.checkCancellation()
+            defer { try? arena.shrinkToBaselineIfNeeded() }
+
+            let cb0 = try makeCommandBuffer(stage: "localizeBoxAsync.prefill")
+            try arena.zeroCaches(commandBuffer: cb0)
+            try encodeBackboneForward(
+                commandBuffer: cb0,
+                inputIds: ids,
+                encodedImages: [encImg],
+                cos16: cos16,
+                sin16: sin16,
+                bidirectional: false,
+                useCache: true,
+                cacheOffset: 0,
+                computeReadout: true
+            )
+            _ = try await commitAndAwaitCheck(cb0, stage: "localizeBoxAsync.prefill")
+            var logits = readLogitsAndAux().logits
+
+            var curOff = ids.count
+            var textPos = nextPosStart
+            var genText = ""
+            var decodedSteps = [BoxJSONGrammarFSM.StepRecord]()
+            decodedSteps.reserveCapacity(BoxJSONGrammarFSM.maxTokens)
+
+            for stepIdx in 0..<BoxJSONGrammarFSM.maxTokens {
+                try Task.checkCancellation()
+                let (rec, nextText, done) = fsm.step(generatedText: genText, readoutLogits: logits)
+                if done || rec == nil { break }
+                guard let record = rec else { break }
+                decodedSteps.append(record)
+                genText = nextText
+
+                if BoxJSONGrammarFSM.isCompleteBoxJSON(genText) || stepIdx == BoxJSONGrammarFSM.maxTokens - 1 {
+                    break
+                }
+                guard curOff + 1 <= arena.boxCtx else {
+                    throw EngineError.contextLengthExceeded(needed: curOff + 1, max: arena.boxCtx)
+                }
+
+                let (c1, s1) = MRoPE.singleTextStepCosSinFloat16(textPos: textPos)
+                let cb = try makeCommandBuffer(stage: "localizeBoxAsync.decode[\(stepIdx)]")
+                try encodeBackboneForward(
+                    commandBuffer: cb,
+                    inputIds: [record.tokenId],
+                    encodedImages: [],
+                    cos16: c1,
+                    sin16: s1,
+                    bidirectional: false,
+                    useCache: true,
+                    cacheOffset: curOff,
+                    computeReadout: true
+                )
+                _ = try await commitAndAwaitCheck(cb, stage: "localizeBoxAsync.decode[\(stepIdx)]")
+                logits = readLogitsAndAux().logits
+                curOff += 1
+                textPos += 1
+            }
+
+            try Task.checkCancellation()
+            let cbP = try makeCommandBuffer(stage: "localizeBoxAsync.present")
+            try encodeBackboneForward(
+                commandBuffer: cbP,
+                inputIds: pIds,
+                encodedImages: [encImg],
+                cos16: pCos,
+                sin16: pSin,
+                bidirectional: true,
+                useCache: false,
+                cacheOffset: 0,
+                computeReadout: true,
+                pruneLastLayer: true
+            )
+            _ = try await commitAndAwaitCheck(cbP, stage: "localizeBoxAsync.present")
+            let presentLogits = readLogitsAndAux().logits
             return (decodedSteps, presentLogits)
         }
 
@@ -1864,23 +2314,137 @@ public final class H2OMetalDecider: @unchecked Sendable {
         return results
     }
 
+    /// Non-blocking Swift Concurrency variant of `decideWithPrefixBatch`.
+    public func decideWithPrefixBatchAsync(
+        session: PrefixSession,
+        questions: [PrefixQuestion],
+        maxBatchTokens: Int = 1024
+    ) async throws -> [DecideResult] {
+        try Task.checkCancellation()
+        guard !questions.isEmpty else { return [] }
+        let effectiveMaxTokens = max(1, maxBatchTokens)
+
+        var allNames = [[String]]()
+        var allDescs = [[String]]()
+        var allIds = [[Int]]()
+        var allCos = [[Float16]]()
+        var allSin = [[Float16]]()
+        allNames.reserveCapacity(questions.count)
+        allDescs.reserveCapacity(questions.count)
+        allIds.reserveCapacity(questions.count)
+        allCos.reserveCapacity(questions.count)
+        allSin.reserveCapacity(questions.count)
+
+        for q in questions {
+            try validateOptions(q.options, type: q.type)
+            let names = q.options.map(\.name)
+            let descs = q.options.map(\.description)
+            let suffixText = buildPrefixSuffixText(
+                session: session, instructions: q.instructions, optionDescriptions: descs, trim: q.trim
+            )
+            let (ids, _) = PromptContract.encodeMultimodalPrompt(chatText: suffixText, tokenizer: tokenizer, imageGridsTHW: [])
+            try validateSession(session, suffixLen: ids.count)
+            let pos = (0..<ids.count).map { session.nextPosStart + $0 }
+            let (c16, s16) = MRoPE.computeCosSinFloat16(posT: pos, posH: pos, posW: pos)
+            allNames.append(names); allDescs.append(descs); allIds.append(ids); allCos.append(c16); allSin.append(s16)
+        }
+
+        var results = [DecideResult]()
+        results.reserveCapacity(questions.count)
+        var cursor = 0
+        while cursor < questions.count {
+            try Task.checkCancellation()
+            var end = cursor
+            var tokSum = 0
+            while end < questions.count && (end == cursor || (tokSum + allIds[end].count <= effectiveMaxTokens && (end - cursor) < 16)) {
+                tokSum += allIds[end].count
+                end += 1
+            }
+            let sliceCount = end - cursor
+            let seqSlice = Array(allIds[cursor..<end])
+            let cosSlice = Array(allCos[cursor..<end])
+            let sinSlice = Array(allSin[cursor..<end])
+            let (avgMs, batchOutputs): (Double, [([Float], [Float16])]) = try await gpuGate.withLockAsync {
+                try Task.checkCancellation()
+                defer { try? arena.shrinkToBaselineIfNeeded() }
+                let cb = try makeCommandBuffer(stage: "decideWithPrefixBatchAsync")
+                try encodePackedBatchForward(
+                    commandBuffer: cb,
+                    seqs: seqSlice,
+                    cosList: cosSlice,
+                    sinList: sinSlice,
+                    bidirectionalFlags: [Bool](repeating: false, count: sliceCount),
+                    prefixSession: session
+                )
+                let gpuMs = try await commitAndAwaitCheck(cb, stage: "decideWithPrefixBatchAsync")
+                var outs = [([Float], [Float16])]()
+                outs.reserveCapacity(sliceCount)
+                for localIdx in 0..<sliceCount {
+                    outs.append(readBatchLogitsAndAux(batchIndex: localIdx))
+                }
+                return (gpuMs / Double(sliceCount), outs)
+            }
+            for localIdx in 0..<sliceCount {
+                let gi = cursor + localIdx
+                let q = questions[gi]
+                var names = allNames[gi], descs = allDescs[gi]
+                let (logits, aux) = batchOutputs[localIdx]
+                results.append(formatDecision(
+                    qtype: q.type, names: &names, descs: &descs, logits: logits, aux: aux,
+                    seqLen: session.prefixLen + allIds[gi].count, isImage: session.isImage,
+                    visionMs: 0.0, backboneMs: avgMs,
+                    useCalibrator: q.useCalibrator, applyIDK: q.applyIDK, applyFloor: q.applyFloor
+                ))
+            }
+            cursor = end
+        }
+        return results
+    }
+
     public struct BatchRequest: Sendable {
         public let type: QuestionType
         public let stateText: String
         public let instructions: String
         public let options: [OptionItem]
         public let images: [ImageInput]
+        public let encodedImages: [EncodedImageBuffer]?
         public let bidirectional: Bool
+        public let useCalibrator: Bool
         public let applyIDK: Bool
+        public let applyFloor: Bool
+        public let trim: Bool
         public let preferHighRes: Bool
 
+        internal var hasImages: Bool {
+            !images.isEmpty || !(encodedImages?.isEmpty ?? true)
+        }
+
         public init(
-            type: QuestionType, stateText: String, instructions: String, options: [OptionItem],
-            images: [ImageInput] = [], bidirectional: Bool = true, applyIDK: Bool = false, preferHighRes: Bool = false
+            type: QuestionType,
+            stateText: String,
+            instructions: String,
+            options: [OptionItem],
+            images: [ImageInput] = [],
+            encodedImages: [EncodedImageBuffer]? = nil,
+            bidirectional: Bool = true,
+            useCalibrator: Bool = true,
+            applyIDK: Bool = false,
+            applyFloor: Bool = true,
+            trim: Bool = true,
+            preferHighRes: Bool = false
         ) {
-            self.type = type; self.stateText = stateText; self.instructions = instructions
-            self.options = options; self.images = images; self.bidirectional = bidirectional
-            self.applyIDK = applyIDK; self.preferHighRes = preferHighRes
+            self.type = type
+            self.stateText = stateText
+            self.instructions = instructions
+            self.options = options
+            self.images = images
+            self.encodedImages = encodedImages
+            self.bidirectional = bidirectional
+            self.useCalibrator = useCalibrator
+            self.applyIDK = applyIDK
+            self.applyFloor = applyFloor
+            self.trim = trim
+            self.preferHighRes = preferHighRes
         }
     }
 
@@ -1896,14 +2460,19 @@ public final class H2OMetalDecider: @unchecked Sendable {
     private func decideImageRequestAsync(_ req: BatchRequest) async throws -> DecideResult {
         try Task.checkCancellation()
         var encImgs = [EncodedImageBuffer]()
-        encImgs.reserveCapacity(req.images.count)
         var visionMs = 0.0
-        try await gpuGate.withLockAsync {
-            for img in req.images {
-                try Task.checkCancellation()
-                let ei = try await encodeImageAsyncLocked(img, preferHighRes: req.preferHighRes)
-                encImgs.append(ei)
-                visionMs += ei.gpuMs
+        if let pre = req.encodedImages, !pre.isEmpty {
+            try validateEncodedImages(pre)
+            encImgs = pre
+        } else if !req.images.isEmpty {
+            encImgs.reserveCapacity(req.images.count)
+            try await gpuGate.withLockAsync {
+                for img in req.images {
+                    try Task.checkCancellation()
+                    let ei = try await encodeImageAsyncLocked(img, preferHighRes: req.preferHighRes)
+                    encImgs.append(ei)
+                    visionMs += ei.gpuMs
+                }
             }
         }
         let imgGrids = encImgs.map(\.gridTHW)
@@ -1916,7 +2485,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             instructions: req.instructions,
             optionDescriptions: descs,
             wideLabels: labels,
-            trim: true,
+            trim: req.trim,
             ask: serveConfig.ask
         )
         let chat = PromptContract.buildChatText(
@@ -1933,6 +2502,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
 
         try Task.checkCancellation()
         let (backboneMs, logits, aux): (Double, [Float], [Float16]) = try await gpuGate.withLockAsync {
+            try Task.checkCancellation()
             defer { try? arena.shrinkToBaselineIfNeeded() }
             let cb = try makeCommandBuffer(stage: "decideBatch.image")
             try encodeBackboneForward(
@@ -1956,7 +2526,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             qtype: req.type, names: &names, descs: &descs, logits: logits, aux: aux,
             seqLen: ids.count, isImage: true,
             visionMs: visionMs, backboneMs: backboneMs,
-            useCalibrator: true, applyIDK: req.applyIDK, applyFloor: true
+            useCalibrator: req.useCalibrator, applyIDK: req.applyIDK, applyFloor: req.applyFloor
         )
     }
 
@@ -1966,6 +2536,9 @@ public final class H2OMetalDecider: @unchecked Sendable {
         guard !requests.isEmpty else { return [] }
         for req in requests {
             try validateOptions(req.options, type: req.type)
+            if let pre = req.encodedImages, !pre.isEmpty {
+                try validateEncodedImages(pre)
+            }
         }
         let effectiveMaxTokens = max(1, maxBatchTokens ?? profile.defaultInitialMaxSeq)
         let maxWorkers = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
@@ -1994,10 +2567,10 @@ public final class H2OMetalDecider: @unchecked Sendable {
                         try Task.checkCancellation()
                         let names = req.options.map(\.name)
                         let descs = req.options.map(\.description)
-                        if req.images.isEmpty {
+                        if !req.hasImages {
                             let user = PromptContract.buildUserTurn(
                                 stateText: req.stateText, instructions: req.instructions,
-                                optionDescriptions: descs, wideLabels: labels, trim: true, ask: ask
+                                optionDescriptions: descs, wideLabels: labels, trim: req.trim, ask: ask
                             )
                             let chat = PromptContract.buildChatText(
                                 system: systemOverride, userText: user, numImages: 0, quote: true
@@ -2030,7 +2603,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             var cursor = 0
             while cursor < windowSlice.count {
                 try Task.checkCancellation()
-                if !windowSlice[cursor].images.isEmpty {
+                if windowSlice[cursor].hasImages {
                     let res = try await decideImageRequestAsync(windowSlice[cursor])
                     results.append(res)
                     cursor += 1
@@ -2040,7 +2613,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 // Collect contiguous text-only requests up to effectiveMaxTokens / 16 items
                 var end = cursor
                 var tokSum = 0
-                while end < windowSlice.count && windowSlice[end].images.isEmpty &&
+                while end < windowSlice.count && !windowSlice[end].hasImages &&
                       (end == cursor || (tokSum + prepared[end].ids.count <= effectiveMaxTokens && (end - cursor) < 16)) {
                     tokSum += prepared[end].ids.count
                     end += 1
@@ -2052,6 +2625,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 let biFlags = (cursor..<end).map { windowSlice[$0].bidirectional }
 
                 let (avgMs, batchOutputs): (Double, [([Float], [Float16])]) = try await gpuGate.withLockAsync {
+                    try Task.checkCancellation()
                     defer { try? arena.shrinkToBaselineIfNeeded() }
                     let cb = try makeCommandBuffer(stage: "decideBatch.text")
                     try encodePackedBatchForward(
@@ -2075,7 +2649,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
                     results.append(formatDecision(
                         qtype: req.type, names: &names, descs: &descs, logits: logits, aux: aux,
                         seqLen: seqs[localIdx].count, isImage: false, visionMs: 0, backboneMs: avgMs,
-                        useCalibrator: true, applyIDK: req.applyIDK, applyFloor: true
+                        useCalibrator: req.useCalibrator, applyIDK: req.applyIDK, applyFloor: req.applyFloor
                     ))
                 }
                 cursor = end
