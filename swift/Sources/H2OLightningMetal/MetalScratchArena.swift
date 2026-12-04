@@ -67,7 +67,7 @@ public final class MetalScratchArena: @unchecked Sendable {
     public private(set) var attnKScratch: BufferSlice // [S, 4, 256] half
     public private(set) var attnVScratch: BufferSlice // [S, 4, 256] half
     public private(set) var attnOut: BufferSlice      // [S, 4096] half
-    public private(set) var splitKScratch: BufferSlice // [16, 8, 258] float (132 KB fixed for Split-K decode)
+    public private(set) var splitKScratch: BufferSlice // [16, 8, 260] float (133 KB fixed, 16B-aligned for Split-K decode)
 
     // MLP subblock view inside `workspace` (offset 0 — disjoint from GDN and Full-Attn!)
     public private(set) var mlpMid: BufferSlice       // [S, 9216] half
@@ -122,7 +122,7 @@ public final class MetalScratchArena: @unchecked Sendable {
         let attnKOff = aAlloc(S * 4 * 256 * 2)
         let attnVOff = aAlloc(S * 4 * 256 * 2)
         let attnOutOff = aAlloc(S * 4096 * 2)
-        let splitKOff = aAlloc(16 * 8 * 258 * 4) // max splitK=8: [16 heads, 8 splits, (m, l, O[256])] float
+        let splitKOff = aAlloc(16 * 8 * 260 * 4) // max splitK=8: [16 heads, 8 splits, (m, l, pad, pad, O[256])] float (16B aligned)
         let attnTotal = a
 
         // 3. MLP layout: mlpMid [S, 9216] half @ 0

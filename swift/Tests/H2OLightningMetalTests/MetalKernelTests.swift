@@ -841,7 +841,7 @@ struct MetalKernelTests {
 
         let bQ = Self.makeBuf(Q), bG = Self.makeBuf(Gate), bK = Self.makeBuf(K), bV = Self.makeBuf(V)
         let bRefOut = Self.makeEmptyBuf(bytes: 16 * 256 * 2)
-        let bPart = Self.makeEmptyBuf(bytes: 16 * 8 * 258 * 4)
+        let bPart = Self.makeEmptyBuf(bytes: 16 * 8 * 260 * 4)
         let bSplitOut = Self.makeEmptyBuf(bytes: 16 * 256 * 2)
 
         // Single-TG reference

@@ -83,9 +83,10 @@ kernel void attn_qknorm_mrope_scatter(
         Q_out[dstBase + d1] = half(n1);
     } else {
         const uint kvh = tgid.x - 16u;
+        const uint dstPos = p.cacheOffset + t;
+        if (kvh >= 4u || dstPos >= p.kvStride) return;
         const uint kBase = t * 10240u + 8192u + kvh * 256u;
         const uint vBase = t * 10240u + 9216u + kvh * 256u;
-        const uint dstPos = p.cacheOffset + t;
         const uint kvBase = (kvh * p.kvStride + dstPos) * 256u;
 
         // Scatter V directly (head-major)
@@ -161,7 +162,7 @@ kernel void flash_attn2_backbone(
     constexpr auto descPV = matmul2d_descriptor(32, 64, 64, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descPV, execution_simdgroups<4>> opPV;
 
-    threadgroup float S_sh[32 * 64]; // 8 KB (aliased with P_sh half[32*64] = 4 KB!)
+    alignas(16) threadgroup float S_sh[32 * 64]; // 8 KB (aliased with P_sh half[32*64] = 4 KB!)
     threadgroup half* P_sh = reinterpret_cast<threadgroup half*>(S_sh);
     tensor<threadgroup float, extents<int32_t, 64, 32>, tensor_inline> tS(S_sh, extents<int32_t, 64, 32>());
     tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline> tP(P_sh, extents<int32_t, 64, 32>());
@@ -170,6 +171,7 @@ kernel void flash_attn2_backbone(
     threadgroup float l_row[32];
     threadgroup float alpha_row[32];
     if (tid < 32u) { m_row[tid] = -1e30f; l_row[tid] = 0.0f; alpha_row[tid] = 1.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     auto o0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
     auto o1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
@@ -312,7 +314,7 @@ kernel void flash_attn2_backbone_lowreg(
     constexpr auto descPV = matmul2d_descriptor(32, 64, 64, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descPV, execution_simdgroups<4>> opPV;
 
-    threadgroup float S_sh[32 * 64]; // 8 KB (aliased with P_sh half[32*64] = 4 KB)
+    alignas(16) threadgroup float S_sh[32 * 64]; // 8 KB (aliased with P_sh half[32*64] = 4 KB)
     threadgroup half* P_sh = reinterpret_cast<threadgroup half*>(S_sh);
     tensor<threadgroup float, extents<int32_t, 64, 32>, tensor_inline> tS(S_sh, extents<int32_t, 64, 32>());
     tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline> tP(P_sh, extents<int32_t, 64, 32>());
@@ -321,6 +323,7 @@ kernel void flash_attn2_backbone_lowreg(
     threadgroup float l_row[32];
     threadgroup float alpha_row[32];
     if (tid < 32u) { m_row[tid] = -1e30f; l_row[tid] = 0.0f; alpha_row[tid] = 1.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     auto o0 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
     auto o1 = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
@@ -425,7 +428,7 @@ kernel void flash_attn_decode_gqa(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    if (qh >= 16u) return;
+    if (qh >= 16u || p.S == 0u) return;
     const uint kvh = qh >> 2;
     const uint qRow = (p.lastTokenOnly != 0) ? (p.S - 1u) : 0u;
     const uint qOff = (qh * p.S + qRow) * 256u;
@@ -456,7 +459,7 @@ kernel void flash_attn_decode_gqa(
     // Merge 4 SIMD-groups via online log-sum-exp in threadgroup memory
     threadgroup float m_sh[4];
     threadgroup float l_sh[4];
-    threadgroup float o_sh[4][256];
+    alignas(16) threadgroup float o_sh[4][256];
     if (lane == 0u) { m_sh[simd_id] = m_i; l_sh[simd_id] = l_i; }
     *reinterpret_cast<threadgroup float4*>(o_sh[simd_id] + lane * 8u) = o0;
     *reinterpret_cast<threadgroup float4*>(o_sh[simd_id] + lane * 8u + 4u) = o1;
@@ -487,14 +490,14 @@ kernel void flash_attn_decode_gqa(
 
 // ============================================================================
 // 3b. Split-K Decode Attention for High-Core GPUs (Pro/Max/Ultra: 32..128 TGs!)
-//     Pass 1 (`part`): Grid (16, splitK, 1), TG (128, 1, 1) -> PartialOut [16, splitK, 258] float
+//     Pass 1 (`part`): Grid (16, splitK, 1), TG (128, 1, 1) -> PartialOut [16, splitK, 260] float
 //     Pass 2 (`reduce`): Grid (16, 1, 1), TG (32, 1, 1) -> Out [1, 16, 256] half
 // ============================================================================
 kernel void flash_attn_decode_splitk_part(
     const device half* Q [[buffer(0)]],        // [16, S, 256] head-major
     const device half* K [[buffer(1)]],        // [4, kvStride, 256] head-major
     const device half* V [[buffer(2)]],        // [4, kvStride, 256] head-major
-    device float* PartialOut [[buffer(3)]],    // [16, splitK, 258] float: [m, l, O[0..255]]
+    device float* PartialOut [[buffer(3)]],    // [16, splitK, 260] float: [m, l, 0, 0, O[0..255]] (16 B aligned)
     constant AttnParams& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
@@ -502,18 +505,18 @@ kernel void flash_attn_decode_splitk_part(
 {
     const uint qh = tgid.x;
     const uint sp = tgid.y;
-    if (qh >= 16u || sp >= p.splitK) return;
+    if (qh >= 16u || p.splitK == 0u || sp >= p.splitK || p.S == 0u) return;
 
     const uint chunk = (p.kvLen + p.splitK - 1u) / p.splitK;
     const uint kvStart = sp * chunk;
     const uint kvEnd = min(p.kvLen, kvStart + chunk);
 
-    device float* dst = PartialOut + (qh * p.splitK + sp) * 258u;
+    device float* dst = PartialOut + (qh * p.splitK + sp) * 260u;
     if (kvStart >= kvEnd) {
         if (simd_id == 0u) {
-            if (lane == 0u) { dst[0] = -1e30f; dst[1] = 0.0f; }
-            *reinterpret_cast<device float4*>(dst + 2u + lane * 8u) = float4(0.0f);
-            *reinterpret_cast<device float4*>(dst + 2u + lane * 8u + 4u) = float4(0.0f);
+            if (lane == 0u) { dst[0] = -1e30f; dst[1] = 0.0f; dst[2] = 0.0f; dst[3] = 0.0f; }
+            *reinterpret_cast<device float4*>(dst + 4u + lane * 8u) = float4(0.0f);
+            *reinterpret_cast<device float4*>(dst + 4u + lane * 8u + 4u) = float4(0.0f);
         }
         return;
     }
@@ -547,7 +550,7 @@ kernel void flash_attn_decode_splitk_part(
 
     threadgroup float m_sh[4];
     threadgroup float l_sh[4];
-    threadgroup float o_sh[4][256];
+    alignas(16) threadgroup float o_sh[4][256];
     if (lane == 0u) { m_sh[simd_id] = m_i; l_sh[simd_id] = l_i; }
     *reinterpret_cast<threadgroup float4*>(o_sh[simd_id] + lane * 8u) = o0;
     *reinterpret_cast<threadgroup float4*>(o_sh[simd_id] + lane * 8u + 4u) = o1;
@@ -566,38 +569,38 @@ kernel void flash_attn_decode_splitk_part(
                 acc1 += *reinterpret_cast<threadgroup float4*>(o_sh[s] + lane * 8u + 4u) * sc;
             }
         }
-        if (lane == 0u) { dst[0] = m_all; dst[1] = l_all; }
-        *reinterpret_cast<device float4*>(dst + 2u + lane * 8u) = acc0;
-        *reinterpret_cast<device float4*>(dst + 2u + lane * 8u + 4u) = acc1;
+        if (lane == 0u) { dst[0] = m_all; dst[1] = l_all; dst[2] = 0.0f; dst[3] = 0.0f; }
+        *reinterpret_cast<device float4*>(dst + 4u + lane * 8u) = acc0;
+        *reinterpret_cast<device float4*>(dst + 4u + lane * 8u + 4u) = acc1;
     }
 }
 
 kernel void flash_attn_decode_splitk_reduce(
-    const device float* PartialIn [[buffer(0)]], // [16, splitK, 258] float
+    const device float* PartialIn [[buffer(0)]], // [16, splitK, 260] float
     const device half* Gate [[buffer(1)]],       // [16, S, 256] head-major
     device half* Out [[buffer(2)]],              // [1, 16, 256] token-major
     constant AttnParams& p [[buffer(3)]],
     uint qh [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    if (qh >= 16u) return;
+    if (qh >= 16u || p.splitK == 0u || p.S == 0u) return;
     const uint splitK = p.splitK;
-    const device float* headBase = PartialIn + qh * splitK * 258u;
+    const device float* headBase = PartialIn + qh * splitK * 260u;
 
     float m_all = -1e30f;
     for (uint s = 0; s < splitK; ++s) {
-        m_all = max(m_all, headBase[s * 258u]);
+        m_all = max(m_all, headBase[s * 260u]);
     }
     float l_all = 0.0f;
     float4 acc0 = float4(0.0f), acc1 = float4(0.0f);
     for (uint s = 0; s < splitK; ++s) {
-        const device float* rec = headBase + s * 258u;
+        const device float* rec = headBase + s * 260u;
         float ms = rec[0];
         if (ms > -1e29f) {
             float sc = exp(ms - m_all);
             l_all += rec[1] * sc;
-            acc0 += *reinterpret_cast<const device float4*>(rec + 2u + lane * 8u) * sc;
-            acc1 += *reinterpret_cast<const device float4*>(rec + 2u + lane * 8u + 4u) * sc;
+            acc0 += *reinterpret_cast<const device float4*>(rec + 4u + lane * 8u) * sc;
+            acc1 += *reinterpret_cast<const device float4*>(rec + 4u + lane * 8u + 4u) * sc;
         }
     }
     float invL = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
@@ -635,18 +638,24 @@ kernel void vit_qkv_rope_split(
 {
     const uint h = tgid.x;
     const uint n = tgid.y;
-    if (h >= 16u || n >= p.N || d >= 64u) return;
+    if (h >= 16u || n >= p.N) return;
 
     const uint base = n * 3072u + h * 64u;
     threadgroup float qsh[64];
     threadgroup float ksh[64];
-    float qv = float(qkv[base + d]);
-    float kv = float(qkv[base + 1024u + d]);
-    float vv = float(qkv[base + 2048u + d]);
-    qsh[d] = qv;
-    ksh[d] = kv;
+    float qv = 0.0f;
+    float kv = 0.0f;
+    float vv = 0.0f;
+    if (d < 64u) {
+        qv = float(qkv[base + d]);
+        kv = float(qkv[base + 1024u + d]);
+        vv = float(qkv[base + 2048u + d]);
+        qsh[d] = qv;
+        ksh[d] = kv;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (d >= 64u) return;
     float c = rot_cos[n * 64u + d];
     float s = rot_sin[n * 64u + d];
     float qp = (d < 32u) ? -qsh[d + 32u] : qsh[d - 32u];
@@ -692,7 +701,7 @@ kernel void flash_attn2_vit_mma(
     constexpr auto descPV = matmul2d_descriptor(32, 64, 64, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<descPV, execution_simdgroups<4>> opPV;
 
-    threadgroup float S_sh[32 * 64]; // 8 KB (aliased with P_sh half[32*64] = 4 KB!)
+    alignas(16) threadgroup float S_sh[32 * 64]; // 8 KB (aliased with P_sh half[32*64] = 4 KB!)
     threadgroup half* P_sh = reinterpret_cast<threadgroup half*>(S_sh);
     tensor<threadgroup float, extents<int32_t, 64, 32>, tensor_inline> tS(S_sh, extents<int32_t, 64, 32>());
     tensor<threadgroup half, extents<int32_t, 64, 32>, tensor_inline> tP(P_sh, extents<int32_t, 64, 32>());
@@ -701,6 +710,7 @@ kernel void flash_attn2_vit_mma(
     threadgroup float l_row[32];
     threadgroup float alpha_row[32];
     if (tid < 32u) { m_row[tid] = -1e30f; l_row[tid] = 0.0f; alpha_row[tid] = 1.0f; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     auto oT = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV), float>();
     #pragma clang loop unroll(full)
@@ -773,7 +783,9 @@ kernel void flash_attn2_vit_mma(
         uint r = (uint)idx[1];
         uint gr = q0 + r;
         if ((int)gr < N) {
-            Out[gr * 1024u + h * 64u + c] = half(oT[i] / l_row[r]);
+            float l = l_row[r];
+            float invL = (l > 0.0f) ? (1.0f / l) : 0.0f;
+            Out[gr * 1024u + h * 64u + c] = half(oT[i] * invL);
         }
     }
 }

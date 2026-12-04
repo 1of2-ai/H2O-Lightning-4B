@@ -62,45 +62,68 @@ kernel void fused_add_rmsnorm(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    const uint row = (p.lastTokenOnly != 0) ? (p.S - 1u) : tgid;
-    const uint outRow = (p.lastTokenOnly != 0) ? 0u : tgid;
+    if (p.S == 0u || p.H == 0u) return;
+    if (p.lastTokenOnly != 0u && tgid != 0u) return;
+    const uint row = (p.lastTokenOnly != 0u) ? (p.S - 1u) : tgid;
+    const uint outRow = (p.lastTokenOnly != 0u) ? 0u : tgid;
     if (row >= p.S) return;
 
     const uint base = row * p.H;
     const bool doTap = (p.tapIndex >= 0 && row == p.S - 1u);
     const uint tapBase = doTap ? ((uint)p.tapIndex * p.H) : 0u;
-
-    // 256 threads handle 2560 dims = 10 dims per thread!
-    float vals[10];
-    float sq = 0.0f;
-    #pragma clang loop unroll(full)
-    for (uint k = 0; k < 10u; ++k) {
-        uint d = tid + k * 256u;
-        float v = float(resid[base + d]);
-        if (p.addDelta != 0) {
-            v += float(delta[base + d]);
-            resid[base + d] = half(v);
-        }
-        if (doTap) {
-            aux_res[tapBase + d] = half(v);
-        }
-        vals[k] = v;
-        sq += v * v;
-    }
-
-    // Reduce across 8 SIMD-groups (256 threads)
-    threadgroup float smem[8];
-    float s32 = simd_sum(sq);
-    if (lane == 0u) smem[simd_id] = s32;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
-    float inv = rsqrt(total * (1.0f / 2560.0f) + p.eps);
-
     const uint outBase = outRow * p.H;
-    #pragma clang loop unroll(full)
-    for (uint k = 0; k < 10u; ++k) {
-        uint d = tid + k * 256u;
-        normed_out[outBase + d] = half(vals[k] * inv * norm_w[d]);
+
+    threadgroup float smem[8];
+    if (p.H == 2560u) {
+        // Fast register-cached path for H=2560 (256 threads x 10 dims)
+        float vals[10];
+        float sq = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 10u; ++k) {
+            uint d = tid + k * 256u;
+            float v = float(resid[base + d]);
+            if (p.addDelta != 0u) {
+                v += float(delta[base + d]);
+                resid[base + d] = half(v);
+            }
+            if (doTap) {
+                aux_res[tapBase + d] = half(v);
+            }
+            vals[k] = v;
+            sq += v * v;
+        }
+        float s32 = simd_sum(sq);
+        if (lane == 0u) smem[simd_id] = s32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+        float inv = rsqrt(total * (1.0f / 2560.0f) + p.eps);
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 10u; ++k) {
+            uint d = tid + k * 256u;
+            normed_out[outBase + d] = half(vals[k] * inv * norm_w[d]);
+        }
+    } else {
+        // General path honoring arbitrary p.H
+        float sq = 0.0f;
+        for (uint d = tid; d < p.H; d += 256u) {
+            float v = float(resid[base + d]);
+            if (p.addDelta != 0u) {
+                v += float(delta[base + d]);
+                resid[base + d] = half(v);
+            }
+            if (doTap) {
+                aux_res[tapBase + d] = half(v);
+            }
+            sq += v * v;
+        }
+        float s32 = simd_sum(sq);
+        if (lane == 0u) smem[simd_id] = s32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float total = smem[0] + smem[1] + smem[2] + smem[3] + smem[4] + smem[5] + smem[6] + smem[7];
+        float inv = rsqrt(total / float(p.H) + p.eps);
+        for (uint d = tid; d < p.H; d += 256u) {
+            normed_out[outBase + d] = half(float(resid[base + d]) * inv * norm_w[d]);
+        }
     }
 }
 
@@ -155,39 +178,64 @@ kernel void vit_layernorm_fp32_to_fp16(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    if (row >= p.N) return;
-    const uint base = row * 1024u;
-    float v[4];
-    float s = 0.0f;
-    #pragma clang loop unroll(full)
-    for (uint k = 0; k < 4u; ++k) {
-        v[k] = x[base + tid + k * 256u];
-        s += v[k];
-    }
-
+    if (row >= p.N || p.dim == 0u) return;
+    const uint base = row * p.dim;
     threadgroup float smem_m[8];
     threadgroup float smem_v[8];
-    float s32 = simd_sum(s);
-    if (lane == 0u) smem_m[simd_id] = s32;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = (smem_m[0] + smem_m[1] + smem_m[2] + smem_m[3] + smem_m[4] + smem_m[5] + smem_m[6] + smem_m[7]) * (1.0f / 1024.0f);
+    if (p.dim == 1024u) {
+        float v[4];
+        float s = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 4u; ++k) {
+            v[k] = x[base + tid + k * 256u];
+            s += v[k];
+        }
+        float s32 = simd_sum(s);
+        if (lane == 0u) smem_m[simd_id] = s32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean = (smem_m[0] + smem_m[1] + smem_m[2] + smem_m[3] + smem_m[4] + smem_m[5] + smem_m[6] + smem_m[7]) * (1.0f / 1024.0f);
 
-    float sq = 0.0f;
-    #pragma clang loop unroll(full)
-    for (uint k = 0; k < 4u; ++k) {
-        v[k] -= mean;
-        sq += v[k] * v[k];
-    }
-    float sq32 = simd_sum(sq);
-    if (lane == 0u) smem_v[simd_id] = sq32;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float var = (smem_v[0] + smem_v[1] + smem_v[2] + smem_v[3] + smem_v[4] + smem_v[5] + smem_v[6] + smem_v[7]) * (1.0f / 1024.0f);
-    float inv = rsqrt(var + p.eps);
+        float sq = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 4u; ++k) {
+            v[k] -= mean;
+            sq += v[k] * v[k];
+        }
+        float sq32 = simd_sum(sq);
+        if (lane == 0u) smem_v[simd_id] = sq32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float var = (smem_v[0] + smem_v[1] + smem_v[2] + smem_v[3] + smem_v[4] + smem_v[5] + smem_v[6] + smem_v[7]) * (1.0f / 1024.0f);
+        float inv = rsqrt(var + p.eps);
 
-    #pragma clang loop unroll(full)
-    for (uint k = 0; k < 4u; ++k) {
-        uint d = tid + k * 256u;
-        out[base + d] = half(v[k] * inv * w[d] + b[d]);
+        #pragma clang loop unroll(full)
+        for (uint k = 0; k < 4u; ++k) {
+            uint d = tid + k * 256u;
+            out[base + d] = half(v[k] * inv * w[d] + b[d]);
+        }
+    } else {
+        float s = 0.0f;
+        for (uint d = tid; d < p.dim; d += 256u) {
+            s += x[base + d];
+        }
+        float s32 = simd_sum(s);
+        if (lane == 0u) smem_m[simd_id] = s32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float mean = (smem_m[0] + smem_m[1] + smem_m[2] + smem_m[3] + smem_m[4] + smem_m[5] + smem_m[6] + smem_m[7]) / float(p.dim);
+
+        float sq = 0.0f;
+        for (uint d = tid; d < p.dim; d += 256u) {
+            float diff = x[base + d] - mean;
+            sq += diff * diff;
+        }
+        float sq32 = simd_sum(sq);
+        if (lane == 0u) smem_v[simd_id] = sq32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float var = (smem_v[0] + smem_v[1] + smem_v[2] + smem_v[3] + smem_v[4] + smem_v[5] + smem_v[6] + smem_v[7]) / float(p.dim);
+        float inv = rsqrt(var + p.eps);
+
+        for (uint d = tid; d < p.dim; d += 256u) {
+            out[base + d] = half((x[base + d] - mean) * inv * w[d] + b[d]);
+        }
     }
 }
 
