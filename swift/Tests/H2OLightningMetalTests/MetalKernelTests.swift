@@ -663,8 +663,7 @@ struct MetalKernelTests {
         for bucket in VisionBucket.allBuckets {
             // Warmup + timed run
             _ = try encoder.encode(rgb: decoded.rgb, width: decoded.width, height: decoded.height, bucket: bucket)
-            let dbgDir = (bucket == .p544x960) ? outDir : nil
-            let enc = try encoder.encode(rgb: decoded.rgb, width: decoded.width, height: decoded.height, bucket: bucket, debugDumpDir: dbgDir)
+            let enc = try encoder.encode(rgb: decoded.rgb, width: decoded.width, height: decoded.height, bucket: bucket)
             let count = bucket.numTokens * 2560
             let data = Data(bytes: enc.buffer.contents(), count: count * 2)
             try data.write(to: outDir.appendingPathComponent("\(bucket.name).f16"))
@@ -802,18 +801,18 @@ struct MetalKernelTests {
 
     // 12. Verify aliased GPU scratch arena + lazy caches + lazy vision encoder memory budgets (8 GB / 16 GB Macs!)
     @Test func scratchArenaMemoryBudget() throws {
-        let arena512 = MetalScratchArena(device: Self.device, initialMaxSeq: 512)
+        let arena512 = try MetalScratchArena(device: Self.device, initialMaxSeq: 512)
         let mb512 = Double(arena512.allocatedBytes) / 1_048_576.0
         #expect(!arena512.hasStatefulCaches)
         #expect(mb512 < 75.0, "8 GB Mac initialMaxSeq=512 scratch arena took \(mb512) MiB (expected < 75 MiB)")
 
-        let arena1024 = MetalScratchArena(device: Self.device, initialMaxSeq: 1024)
+        let arena1024 = try MetalScratchArena(device: Self.device, initialMaxSeq: 1024)
         let mb1024 = Double(arena1024.allocatedBytes) / 1_048_576.0
         #expect(!arena1024.hasStatefulCaches)
         #expect(mb1024 < 140.0, "16 GB Mac initialMaxSeq=1024 scratch arena took \(mb1024) MiB (expected < 140 MiB)")
 
         // Trigger lazy stateful caches (Box / PrefixSession)
-        arena1024.ensureStatefulCaches()
+        try arena1024.ensureStatefulCaches()
         #expect(arena1024.hasStatefulCaches)
         let mb1024WithCaches = Double(arena1024.allocatedBytes) / 1_048_576.0
         #expect(mb1024WithCaches < 325.0, "Scratch + stateful caches took \(mb1024WithCaches) MiB (expected < 325 MiB)")

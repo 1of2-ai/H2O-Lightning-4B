@@ -167,7 +167,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
         self.store = try MetalWeightStore(url: weightsURL, device: dev)
         self.pipelines = try MetalPipelineLibrary(device: dev)
         self.visionEncoder = try MetalVisionEncoder(device: dev, queue: q, store: store, pipelines: pipelines, profile: activeProfile)
-        self.arena = MetalScratchArena(
+        self.arena = try MetalScratchArena(
             device: dev,
             initialMaxSeq: initialMaxSeq ?? activeProfile.defaultInitialMaxSeq,
             boxCtx: boxCtx
@@ -524,9 +524,10 @@ public final class H2OMetalDecider: @unchecked Sendable {
         computeReadout: Bool,
         pruneLastLayer: Bool = false,
         readOnlyGdnSession: PrefixSession? = nil
-    ) {
+    ) throws {
         let S = inputIds.count
-        arena.ensureSeqCapacity(S)
+        try arena.ensureSeqCapacity(S)
+        let statefulCaches = useCache ? try arena.ensureStatefulCaches() : nil
 
         // Stage inputs into shared buffers
         let idPtr = arena.inputIds.contents().bindMemory(to: Int32.self, capacity: S)
@@ -553,18 +554,16 @@ public final class H2OMetalDecider: @unchecked Sendable {
             imgEmbedBuf = encodedImages[0].buffer
         } else {
             let totalBytes = encodedImages.reduce(0) { $0 + $1.numTokens * 2560 * 2 }
-            if arena.multiImgConcat.length < totalBytes {
-                arena.multiImgConcat = device.makeBuffer(length: totalBytes, options: .storageModePrivate)!
-            }
+            let concatBuf = try arena.ensureMultiImgCapacity(totalBytes)
             let blit = cb.makeBlitCommandEncoder()!
             var dstOff = 0
             for ei in encodedImages {
                 let sz = ei.numTokens * 2560 * 2
-                blit.copy(from: ei.buffer, sourceOffset: 0, to: arena.multiImgConcat, destinationOffset: dstOff, size: sz)
+                blit.copy(from: ei.buffer, sourceOffset: 0, to: concatBuf, destinationOffset: dstOff, size: sz)
                 dstOff += sz
             }
             blit.endEncoding()
-            imgEmbedBuf = arena.multiImgConcat
+            imgEmbedBuf = concatBuf
         }
 
         let enc = cb.makeComputeCommandEncoder()!
@@ -635,8 +634,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 }
 
                 let gdnCacheMode: UInt32 = (readOnlyGdnSession != nil) ? 2 : (useCache ? 1 : 0)
-                let convBuf = readOnlyGdnSession?.convStates ?? (useCache ? arena.convStates : arena.multiImgConcat)
-                let recBuf = readOnlyGdnSession?.recStates ?? (useCache ? arena.recStates : arena.multiImgConcat)
+                let convBuf = readOnlyGdnSession?.convStates ?? (statefulCaches?.convStates ?? arena.multiImgConcat)
+                let recBuf = readOnlyGdnSession?.recStates ?? (statefulCaches?.recStates ?? arena.multiImgConcat)
                 var gp = GdnParams(S: UInt32(S), useCache: gdnCacheMode)
                 let convOff = (gdnCacheMode != 0) ? (L.cacheIdx * arena.convLayerStride) : 0
                 let recOff = (gdnCacheMode != 0) ? (L.cacheIdx * arena.recLayerStride) : 0
@@ -729,8 +728,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
                              out: arena.attnQgkv.buffer, oOff: arena.attnQgkv.offset,
                              M: S, N: 10240, K: 2560)
 
-                let kBuf = useCache ? arena.kCache : arena.attnKScratch.buffer
-                let vBuf = useCache ? arena.vCache : arena.attnVScratch.buffer
+                let kBuf = statefulCaches?.kCache ?? arena.attnKScratch.buffer
+                let vBuf = statefulCaches?.vCache ?? arena.attnVScratch.buffer
                 let kOff = useCache ? (L.cacheIdx * arena.kLayerStride) : arena.attnKScratch.offset
                 let vOff = useCache ? (L.cacheIdx * arena.kLayerStride) : arena.attnVScratch.offset
                 let kvStride = useCache ? arena.boxCtx : S
@@ -892,7 +891,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
         let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
 
         let cb = queue.makeCommandBuffer()!
-        encodeBackboneForward(
+        try encodeBackboneForward(
             commandBuffer: cb,
             inputIds: ids,
             encodedImages: encImgs,
@@ -952,8 +951,9 @@ public final class H2OMetalDecider: @unchecked Sendable {
         let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
 
         let cb = queue.makeCommandBuffer()!
-        arena.zeroCaches(commandBuffer: cb)
-        encodeBackboneForward(
+        let caches = try arena.ensureStatefulCaches()
+        try arena.zeroCaches(commandBuffer: cb)
+        try encodeBackboneForward(
             commandBuffer: cb,
             inputIds: ids,
             encodedImages: encImgs,
@@ -969,8 +969,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
         let kvHeadBytes = ids.count * 256 * 2
         let kSnap = device.makeBuffer(length: max(8 * 4 * kvHeadBytes, 256), options: .storageModePrivate)!
         let vSnap = device.makeBuffer(length: max(8 * 4 * kvHeadBytes, 256), options: .storageModePrivate)!
-        let cSnap = device.makeBuffer(length: arena.convStates.length, options: .storageModePrivate)!
-        let rSnap = device.makeBuffer(length: arena.recStates.length, options: .storageModePrivate)!
+        let cSnap = device.makeBuffer(length: caches.convStates.length, options: .storageModePrivate)!
+        let rSnap = device.makeBuffer(length: caches.recStates.length, options: .storageModePrivate)!
         let headStride = arena.boxCtx * 256 * 2
         let blit = cb.makeBlitCommandEncoder()!
         for l in 0..<8 {
@@ -978,12 +978,12 @@ public final class H2OMetalDecider: @unchecked Sendable {
             for h in 0..<4 {
                 let srcOff = lOff + h * headStride
                 let dstOff = (l * 4 + h) * kvHeadBytes
-                blit.copy(from: arena.kCache, sourceOffset: srcOff, to: kSnap, destinationOffset: dstOff, size: kvHeadBytes)
-                blit.copy(from: arena.vCache, sourceOffset: srcOff, to: vSnap, destinationOffset: dstOff, size: kvHeadBytes)
+                blit.copy(from: caches.kCache, sourceOffset: srcOff, to: kSnap, destinationOffset: dstOff, size: kvHeadBytes)
+                blit.copy(from: caches.vCache, sourceOffset: srcOff, to: vSnap, destinationOffset: dstOff, size: kvHeadBytes)
             }
         }
-        blit.copy(from: arena.convStates, sourceOffset: 0, to: cSnap, destinationOffset: 0, size: arena.convStates.length)
-        blit.copy(from: arena.recStates, sourceOffset: 0, to: rSnap, destinationOffset: 0, size: arena.recStates.length)
+        blit.copy(from: caches.convStates, sourceOffset: 0, to: cSnap, destinationOffset: 0, size: caches.convStates.length)
+        blit.copy(from: caches.recStates, sourceOffset: 0, to: rSnap, destinationOffset: 0, size: caches.recStates.length)
         blit.endEncoding()
 
         cb.commit()
@@ -1024,6 +1024,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
 
         // Only restore the compact `prefixLen` KV slices (ZERO 50 MB GDN blit: GDN reads session directly with useCache=2!)
         let cb = queue.makeCommandBuffer()!
+        let caches = try arena.ensureStatefulCaches()
         let kvHeadBytes = session.prefixLen * 256 * 2
         let headStride = arena.boxCtx * 256 * 2
         let blit = cb.makeBlitCommandEncoder()!
@@ -1032,13 +1033,13 @@ public final class H2OMetalDecider: @unchecked Sendable {
             for h in 0..<4 {
                 let srcOff = (l * 4 + h) * kvHeadBytes
                 let dstOff = lOff + h * headStride
-                blit.copy(from: session.kCache, sourceOffset: srcOff, to: arena.kCache, destinationOffset: dstOff, size: kvHeadBytes)
-                blit.copy(from: session.vCache, sourceOffset: srcOff, to: arena.vCache, destinationOffset: dstOff, size: kvHeadBytes)
+                blit.copy(from: session.kCache, sourceOffset: srcOff, to: caches.kCache, destinationOffset: dstOff, size: kvHeadBytes)
+                blit.copy(from: session.vCache, sourceOffset: srcOff, to: caches.vCache, destinationOffset: dstOff, size: kvHeadBytes)
             }
         }
         blit.endEncoding()
 
-        encodeBackboneForward(
+        try encodeBackboneForward(
             commandBuffer: cb,
             inputIds: ids,
             encodedImages: [],
@@ -1090,8 +1091,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
         let (cos16, sin16) = MRoPE.computeCosSinFloat16(posT: pT, posH: pH, posW: pW)
 
         let cb0 = queue.makeCommandBuffer()!
-        arena.zeroCaches(commandBuffer: cb0)
-        encodeBackboneForward(
+        try arena.zeroCaches(commandBuffer: cb0)
+        try encodeBackboneForward(
             commandBuffer: cb0,
             inputIds: ids,
             encodedImages: [encImg],
@@ -1122,7 +1123,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
 
             let (c1, s1) = MRoPE.singleTextStepCosSinFloat16(textPos: textPos)
             let cb = queue.makeCommandBuffer()!
-            encodeBackboneForward(
+            try encodeBackboneForward(
                 commandBuffer: cb,
                 inputIds: [rec!.tokenId],
                 encodedImages: [],
@@ -1159,7 +1160,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
         let (pCos, pSin) = MRoPE.computeCosSinFloat16(posT: ppT, posH: ppH, posW: ppW)
 
         let cbP = queue.makeCommandBuffer()!
-        encodeBackboneForward(
+        try encodeBackboneForward(
             commandBuffer: cbP,
             inputIds: pIds,
             encodedImages: [encImg],
@@ -1211,7 +1212,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
         sinList: [[Float16]],
         bidirectionalFlags: [Bool],
         prefixSession: PrefixSession? = nil
-    ) {
+    ) throws {
         let B = seqs.count
         var offs = [Int]()
         offs.reserveCapacity(B)
@@ -1220,8 +1221,9 @@ public final class H2OMetalDecider: @unchecked Sendable {
             offs.append(T)
             T += s.count
         }
-        arena.ensureSeqCapacity(T)
-        arena.ensureBatchCapacity(B)
+        try arena.ensureSeqCapacity(T)
+        try arena.ensureBatchCapacity(B)
+        let statefulCaches = (prefixSession != nil) ? try arena.ensureStatefulCaches() : nil
 
         // Stage all B sequences contiguously into shared buffers
         let idPtr = arena.inputIds.contents().bindMemory(to: Int32.self, capacity: T)
@@ -1240,7 +1242,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
         }
 
         // For PrefixSession batching, restore compact KV cache ONCE for all B suffix questions (zero GDN blit!)
-        if let session = prefixSession {
+        if let session = prefixSession, let caches = statefulCaches {
             let kvHeadBytes = session.prefixLen * 256 * 2
             let headStride = arena.boxCtx * 256 * 2
             let blit = cb.makeBlitCommandEncoder()!
@@ -1249,8 +1251,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
                 for h in 0..<4 {
                     let srcOff = (l * 4 + h) * kvHeadBytes
                     let dstOff = lOff + h * headStride
-                    blit.copy(from: session.kCache, sourceOffset: srcOff, to: arena.kCache, destinationOffset: dstOff, size: kvHeadBytes)
-                    blit.copy(from: session.vCache, sourceOffset: srcOff, to: arena.vCache, destinationOffset: dstOff, size: kvHeadBytes)
+                    blit.copy(from: session.kCache, sourceOffset: srcOff, to: caches.kCache, destinationOffset: dstOff, size: kvHeadBytes)
+                    blit.copy(from: session.vCache, sourceOffset: srcOff, to: caches.vCache, destinationOffset: dstOff, size: kvHeadBytes)
                 }
             }
             blit.endEncoding()
@@ -1403,8 +1405,8 @@ public final class H2OMetalDecider: @unchecked Sendable {
                              M: T, N: 10240, K: 2560)
 
                 let useKVCache = (prefixSession != nil)
-                let kBuf = useKVCache ? arena.kCache : arena.attnKScratch.buffer
-                let vBuf = useKVCache ? arena.vCache : arena.attnVScratch.buffer
+                let kBuf = statefulCaches?.kCache ?? arena.attnKScratch.buffer
+                let vBuf = statefulCaches?.vCache ?? arena.attnVScratch.buffer
                 let kOff = useKVCache ? (L.cacheIdx * arena.kLayerStride) : arena.attnKScratch.offset
                 let vOff = useKVCache ? (L.cacheIdx * arena.kLayerStride) : arena.attnVScratch.offset
 
@@ -1568,7 +1570,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             }
             let sliceCount = end - cursor
             let cb = queue.makeCommandBuffer()!
-            encodePackedBatchForward(
+            try encodePackedBatchForward(
                 commandBuffer: cb,
                 seqs: Array(allIds[cursor..<end]),
                 cosList: Array(allCos[cursor..<end]),
@@ -1677,7 +1679,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
             let biFlags = (cursor..<end).map { requests[$0].bidirectional }
 
             let cb = queue.makeCommandBuffer()!
-            encodePackedBatchForward(
+            try encodePackedBatchForward(
                 commandBuffer: cb, seqs: seqs, cosList: cosList, sinList: sinList,
                 bidirectionalFlags: biFlags, prefixSession: nil
             )

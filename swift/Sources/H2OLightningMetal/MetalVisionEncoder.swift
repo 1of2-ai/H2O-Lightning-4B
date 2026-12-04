@@ -1,6 +1,7 @@
 import Foundation
 import H2OLightningHost
 import Metal
+import os
 
 /// GPU-resident encoded image embeddings `[numTokens, 2560]` FP16, reusable across multiple decisions / Box calls
 /// with zero CPU readback!
@@ -18,27 +19,54 @@ public struct EncodedImageBuffer: @unchecked Sendable {
 ///   - FP16 -> FP32 `mpp::tensor_ops::matmul2d` GEMMs + FP32 residuals & LayerNorm (zero block-23 FP16 overflow!)
 ///   - Metal 4 MPP FlashAttention-2 (8 KB shared memory, zero `[16, N, N]` DRAM materialization)
 public final class MetalVisionEncoder: @unchecked Sendable {
-    public struct LayerWeights {
-        public let norm1W: Int
-        public let norm1B: Int
-        public let qkvW: Int
-        public let qkvB: Int
-        public let projW: Int
-        public let projB: Int
-        public let norm2W: Int
-        public let norm2B: Int
-        public let fc1W: Int
-        public let fc1B: Int
-        public let fc2W: Int
-        public let fc2B: Int
+    public enum VisionError: Error, LocalizedError {
+        case invalidDimensions(width: Int, height: Int, reason: String)
+        case invalidRGBLength(actual: Int, expected: Int)
+        case unsupportedBucket(String)
+        case allocationFailed(name: String, bytes: Int)
+        case gpuExecutionFailed(stage: String, status: MTLCommandBufferStatus, underlying: String?)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidDimensions(let w, let h, let reason):
+                return "Invalid vision input dimensions \(w)x\(h): \(reason)"
+            case .invalidRGBLength(let actual, let expected):
+                return "RGB buffer length \(actual) is smaller than required \(expected) bytes"
+            case .unsupportedBucket(let name):
+                return "Unsupported or unrecognized vision bucket '\(name)'"
+            case .allocationFailed(let name, let bytes):
+                return "Failed to allocate Metal vision resource '\(name)' (\(bytes) bytes)"
+            case .gpuExecutionFailed(let stage, let status, let underlying):
+                return "Metal vision GPU execution failed at \(stage) (status=\(status.rawValue)): \(underlying ?? "unknown error")"
+            }
+        }
     }
 
-    public struct BucketTables {
-        public let biIdxOff: Int
-        public let biWOff: Int
-        public let rotCosOff: Int
-        public let rotSinOff: Int
+    internal struct LayerWeights: Sendable {
+        let norm1W: Int
+        let norm1B: Int
+        let qkvW: Int
+        let qkvB: Int
+        let projW: Int
+        let projB: Int
+        let norm2W: Int
+        let norm2B: Int
+        let fc1W: Int
+        let fc1B: Int
+        let fc2W: Int
+        let fc2B: Int
     }
+
+    internal struct BucketTables: Sendable {
+        let biIdxOff: Int
+        let biWOff: Int
+        let rotCosOff: Int
+        let rotSinOff: Int
+    }
+
+    public static let maxInputPixels = 64_000_000
+    public static let maxTransientBytes = 256 * 1024 * 1024
+    private static let transientRetainCapBytes = 32 * 1024 * 1024
 
     private let device: MTLDevice
     private let queue: MTLCommandQueue
@@ -84,14 +112,25 @@ public final class MetalVisionEncoder: @unchecked Sendable {
     private var cachedHKsize: Int = 0
     private var cachedVKsize: Int = 0
 
-    /// Total GPU scratch bytes currently allocated by the vision encoder (`0` before first `encode`).
-    public var allocatedScratchBytes: Int {
+    private let _scratchBytesLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    private func computeScratchBytes() -> Int {
         let bufs: [MTLBuffer?] = [
             rgbBuf, horizBuf, patchesBuf, xFP32, normedFP16,
             qHead, kHead, vHead, attnOutFP16, mlpFP16,
             hXminBuf, hCntBuf, hCoeffBuf, vXminBuf, vCntBuf, vCoeffBuf
         ]
         return bufs.compactMap { $0?.length }.reduce(0, +)
+    }
+
+    private func refreshScratchBytes() {
+        let total = computeScratchBytes()
+        _scratchBytesLock.withLock { $0 = total }
+    }
+
+    /// Total GPU scratch bytes currently allocated by the vision encoder (`0` before first `encode`). Thread-safe.
+    public var allocatedScratchBytes: Int {
+        _scratchBytesLock.withLock { $0 }
     }
 
     public init(
@@ -149,129 +188,246 @@ public final class MetalVisionEncoder: @unchecked Sendable {
         self.bucketTables = bMap
     }
 
-    private func ensurePatchScratch(_ N: Int) {
-        guard N > allocN else { return }
-        self.allocN = N
-        func priv(_ bytes: Int) -> MTLBuffer {
-            device.makeBuffer(length: max(bytes, 256), options: .storageModePrivate)!
+    private func makeBuffer(length: Int, options: MTLResourceOptions, name: String) throws -> MTLBuffer {
+        let allocLen = max(length, 256)
+        guard let buf = device.makeBuffer(length: allocLen, options: options) else {
+            throw VisionError.allocationFailed(name: name, bytes: allocLen)
         }
-        self.patchesBuf = priv(N * 1536 * 2)
-        self.xFP32 = priv(N * 1024 * 4)
-        self.normedFP16 = priv(N * 1024 * 2)
-        self.qHead = priv(16 * N * 64 * 2)
-        self.kHead = priv(16 * N * 64 * 2)
-        self.vHead = priv(16 * N * 64 * 2)
-        self.attnOutFP16 = priv(N * 1024 * 2)
-        self.mlpFP16 = priv(N * 4096 * 2)
+        return buf
     }
 
-    private func ensureCoeffTables(inW: Int, inH: Int, outW: Int, outH: Int) {
+    private func ensurePatchScratch(_ N: Int) throws {
+        guard N > 0 else {
+            throw VisionError.invalidDimensions(width: N, height: 1, reason: "numPatches must be > 0")
+        }
+        guard N > allocN else { return }
+        let newPatches = try makeBuffer(length: N * 1536 * 2, options: .storageModePrivate, name: "patchesBuf")
+        let newX = try makeBuffer(length: N * 1024 * 4, options: .storageModePrivate, name: "xFP32")
+        let newNormed = try makeBuffer(length: N * 1024 * 2, options: .storageModePrivate, name: "normedFP16")
+        let newQ = try makeBuffer(length: 16 * N * 64 * 2, options: .storageModePrivate, name: "qHead")
+        let newK = try makeBuffer(length: 16 * N * 64 * 2, options: .storageModePrivate, name: "kHead")
+        let newV = try makeBuffer(length: 16 * N * 64 * 2, options: .storageModePrivate, name: "vHead")
+        let newAttn = try makeBuffer(length: N * 1024 * 2, options: .storageModePrivate, name: "attnOutFP16")
+        let newMlp = try makeBuffer(length: N * 4096 * 2, options: .storageModePrivate, name: "mlpFP16")
+
+        self.patchesBuf = newPatches
+        self.xFP32 = newX
+        self.normedFP16 = newNormed
+        self.qHead = newQ
+        self.kHead = newK
+        self.vHead = newV
+        self.attnOutFP16 = newAttn
+        self.mlpFP16 = newMlp
+        self.allocN = N
+        refreshScratchBytes()
+    }
+
+    private func ensureCoeffTables(inW: Int, inH: Int, outW: Int, outH: Int) throws {
         if cachedHKey != (inW, outW) {
             let tab = ImagePreprocess.precomputeCoeffs(inSize: inW, outSize: outW)
             let xmins = tab.xmins.map { Int32($0) }
             let cnts = tab.counts.map { Int32($0) }
-            if hCoeffBuf == nil || hCoeffBuf!.length < tab.coeffs.count * 4 {
-                hCoeffBuf = device.makeBuffer(length: max(tab.coeffs.count * 4, 256), options: .storageModeShared)!
+            let coeffBytes = tab.coeffs.count * 4
+            let idxBytes = outW * 4
+
+            let cBuf: MTLBuffer
+            if let existing = hCoeffBuf, existing.length >= coeffBytes {
+                cBuf = existing
+            } else {
+                cBuf = try makeBuffer(length: coeffBytes, options: .storageModeShared, name: "hCoeffBuf")
             }
-            if hXminBuf == nil || hXminBuf!.length < outW * 4 {
-                hXminBuf = device.makeBuffer(length: max(outW * 4, 256), options: .storageModeShared)!
-                hCntBuf = device.makeBuffer(length: max(outW * 4, 256), options: .storageModeShared)!
+            let xBuf: MTLBuffer
+            let nBuf: MTLBuffer
+            if let exX = hXminBuf, let exC = hCntBuf, exX.length >= idxBytes, exC.length >= idxBytes {
+                xBuf = exX; nBuf = exC
+            } else {
+                xBuf = try makeBuffer(length: idxBytes, options: .storageModeShared, name: "hXminBuf")
+                nBuf = try makeBuffer(length: idxBytes, options: .storageModeShared, name: "hCntBuf")
             }
-            memcpy(hXminBuf!.contents(), xmins, outW * 4)
-            memcpy(hCntBuf!.contents(), cnts, outW * 4)
-            memcpy(hCoeffBuf!.contents(), tab.coeffs, tab.coeffs.count * 4)
-            cachedHKey = (inW, outW)
-            cachedHKsize = tab.ksize
+
+            if idxBytes > 0 {
+                xmins.withUnsafeBytes { if let p = $0.baseAddress { memcpy(xBuf.contents(), p, idxBytes) } }
+                cnts.withUnsafeBytes { if let p = $0.baseAddress { memcpy(nBuf.contents(), p, idxBytes) } }
+            }
+            if coeffBytes > 0 {
+                tab.coeffs.withUnsafeBytes { if let p = $0.baseAddress { memcpy(cBuf.contents(), p, coeffBytes) } }
+            }
+            self.hCoeffBuf = cBuf
+            self.hXminBuf = xBuf
+            self.hCntBuf = nBuf
+            self.cachedHKey = (inW, outW)
+            self.cachedHKsize = tab.ksize
+            refreshScratchBytes()
         }
         if cachedVKey != (inH, outH) {
             let tab = ImagePreprocess.precomputeCoeffs(inSize: inH, outSize: outH)
             let xmins = tab.xmins.map { Int32($0) }
             let cnts = tab.counts.map { Int32($0) }
-            if vCoeffBuf == nil || vCoeffBuf!.length < tab.coeffs.count * 4 {
-                vCoeffBuf = device.makeBuffer(length: max(tab.coeffs.count * 4, 256), options: .storageModeShared)!
+            let coeffBytes = tab.coeffs.count * 4
+            let idxBytes = outH * 4
+
+            let cBuf: MTLBuffer
+            if let existing = vCoeffBuf, existing.length >= coeffBytes {
+                cBuf = existing
+            } else {
+                cBuf = try makeBuffer(length: coeffBytes, options: .storageModeShared, name: "vCoeffBuf")
             }
-            if vXminBuf == nil || vXminBuf!.length < outH * 4 {
-                vXminBuf = device.makeBuffer(length: max(outH * 4, 256), options: .storageModeShared)!
-                vCntBuf = device.makeBuffer(length: max(outH * 4, 256), options: .storageModeShared)!
+            let xBuf: MTLBuffer
+            let nBuf: MTLBuffer
+            if let exX = vXminBuf, let exC = vCntBuf, exX.length >= idxBytes, exC.length >= idxBytes {
+                xBuf = exX; nBuf = exC
+            } else {
+                xBuf = try makeBuffer(length: idxBytes, options: .storageModeShared, name: "vXminBuf")
+                nBuf = try makeBuffer(length: idxBytes, options: .storageModeShared, name: "vCntBuf")
             }
-            memcpy(vXminBuf!.contents(), xmins, outH * 4)
-            memcpy(vCntBuf!.contents(), cnts, outH * 4)
-            memcpy(vCoeffBuf!.contents(), tab.coeffs, tab.coeffs.count * 4)
-            cachedVKey = (inH, outH)
-            cachedVKsize = tab.ksize
+
+            if idxBytes > 0 {
+                xmins.withUnsafeBytes { if let p = $0.baseAddress { memcpy(xBuf.contents(), p, idxBytes) } }
+                cnts.withUnsafeBytes { if let p = $0.baseAddress { memcpy(nBuf.contents(), p, idxBytes) } }
+            }
+            if coeffBytes > 0 {
+                tab.coeffs.withUnsafeBytes { if let p = $0.baseAddress { memcpy(cBuf.contents(), p, coeffBytes) } }
+            }
+            self.vCoeffBuf = cBuf
+            self.vXminBuf = xBuf
+            self.vCntBuf = nBuf
+            self.cachedVKey = (inH, outH)
+            self.cachedVKsize = tab.ksize
+            refreshScratchBytes()
         }
     }
 
-    /// Encode raw RGB `[inH, inW, 3]` UInt8 pixels into a GPU-resident `EncodedImageBuffer` `[numTokens, 2560]` FP16.
-    public func encode(
+    private func releaseOversizedTransients() {
+        var changed = false
+        if let r = rgbBuf, r.length > Self.transientRetainCapBytes {
+            rgbBuf = nil
+            changed = true
+        }
+        if let h = horizBuf, h.length > Self.transientRetainCapBytes {
+            horizBuf = nil
+            changed = true
+        }
+        if changed {
+            refreshScratchBytes()
+        }
+    }
+
+    private func encodeCommandBuffer(
         rgb: [UInt8],
         width inW: Int,
         height inH: Int,
-        bucket: VisionBucket,
-        debugDumpDir: URL? = nil
-    ) throws -> EncodedImageBuffer {
-        let N = bucket.numPatches
-        let T = bucket.numTokens
-        let tables = bucketTables[bucket.name]!
+        bucket: VisionBucket
+    ) throws -> (cb: MTLCommandBuffer, outBuf: MTLBuffer, bucket: VisionBucket) {
+        guard inW > 0, inH > 0 else {
+            throw VisionError.invalidDimensions(width: inW, height: inH, reason: "width and height must be positive")
+        }
+        let (pixels, pxOverflow) = inW.multipliedReportingOverflow(by: inH)
+        guard !pxOverflow, pixels <= Self.maxInputPixels else {
+            throw VisionError.invalidDimensions(
+                width: inW, height: inH,
+                reason: "pixel count exceeds limit \(Self.maxInputPixels)"
+            )
+        }
+        let (expectedRGB, rgbOverflow) = pixels.multipliedReportingOverflow(by: 3)
+        guard !rgbOverflow else {
+            throw VisionError.invalidDimensions(width: inW, height: inH, reason: "RGB byte count overflow")
+        }
+        guard rgb.count >= expectedRGB else {
+            throw VisionError.invalidRGBLength(actual: rgb.count, expected: expectedRGB)
+        }
+        guard let validBucket = VisionBucket.validated(bucket), let tables = bucketTables[validBucket.name] else {
+            throw VisionError.unsupportedBucket(bucket.name)
+        }
+        let (hRowPx, hRowOv) = inH.multipliedReportingOverflow(by: validBucket.width)
+        let (horizNeed, hBytesOv) = hRowPx.multipliedReportingOverflow(by: 3)
+        guard !hRowOv, !hBytesOv, horizNeed > 0, horizNeed <= Self.maxTransientBytes else {
+            throw VisionError.invalidDimensions(
+                width: inW, height: inH,
+                reason: "intermediate bicubic buffer exceeds limit \(Self.maxTransientBytes) bytes"
+            )
+        }
+
+        let N = validBucket.numPatches
+        let T = validBucket.numTokens
         let wBuf = store.buffer
 
-        ensurePatchScratch(N)
+        try ensurePatchScratch(N)
 
-        // Stage RGB bytes into lazily sized shared buffer
-        if rgbBuf == nil || rgbBuf!.length < rgb.count {
-            rgbBuf = device.makeBuffer(length: max(rgb.count, 256), options: .storageModeShared)!
+        let stagedRGB: MTLBuffer
+        if let existing = rgbBuf, existing.length >= expectedRGB {
+            stagedRGB = existing
+        } else {
+            stagedRGB = try makeBuffer(length: expectedRGB, options: .storageModeShared, name: "rgbBuf")
+            self.rgbBuf = stagedRGB
         }
-        _ = rgb.withUnsafeBytes { raw in
-            memcpy(rgbBuf!.contents(), raw.baseAddress!, raw.count)
+        rgb.withUnsafeBytes { raw in
+            if let base = raw.baseAddress, expectedRGB > 0 {
+                memcpy(stagedRGB.contents(), base, expectedRGB)
+            }
         }
-        let horizNeed = inH * bucket.width * 3
-        if horizBuf == nil || horizBuf!.length < horizNeed {
-            horizBuf = device.makeBuffer(length: max(horizNeed, 256), options: .storageModePrivate)!
-        }
-        ensureCoeffTables(inW: inW, inH: inH, outW: bucket.width, outH: bucket.height)
 
-        let patchesBuf = self.patchesBuf!
-        let xFP32 = self.xFP32!
-        let normedFP16 = self.normedFP16!
-        let qHead = self.qHead!
-        let kHead = self.kHead!
-        let vHead = self.vHead!
-        let attnOutFP16 = self.attnOutFP16!
-        let mlpFP16 = self.mlpFP16!
+        let stagedHoriz: MTLBuffer
+        if let existing = horizBuf, existing.length >= horizNeed {
+            stagedHoriz = existing
+        } else {
+            stagedHoriz = try makeBuffer(length: horizNeed, options: .storageModePrivate, name: "horizBuf")
+            self.horizBuf = stagedHoriz
+        }
+
+        try ensureCoeffTables(inW: inW, inH: inH, outW: validBucket.width, outH: validBucket.height)
+        refreshScratchBytes()
+
+        guard let patchesBuf = self.patchesBuf,
+              let xFP32 = self.xFP32,
+              let normedFP16 = self.normedFP16,
+              let qHead = self.qHead,
+              let kHead = self.kHead,
+              let vHead = self.vHead,
+              let attnOutFP16 = self.attnOutFP16,
+              let mlpFP16 = self.mlpFP16,
+              let hXmin = self.hXminBuf,
+              let hCnt = self.hCntBuf,
+              let hCoeff = self.hCoeffBuf,
+              let vXmin = self.vXminBuf,
+              let vCnt = self.vCntBuf,
+              let vCoeff = self.vCoeffBuf else {
+            throw VisionError.allocationFailed(name: "visionScratch", bytes: 0)
+        }
 
         // Output buffer (shared so tests/callers can inspect if needed, zero-copy for backbone GPU scatter!)
-        let outBuf = device.makeBuffer(length: T * 2560 * 2, options: .storageModeShared)!
+        let outBuf = try makeBuffer(length: T * 2560 * 2, options: .storageModeShared, name: "visionOutBuf")
 
-        let cb = queue.makeCommandBuffer()!
-        let enc = cb.makeComputeCommandEncoder()!
+        guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
+            throw VisionError.allocationFailed(name: "MTLCommandBuffer/ComputeEncoder", bytes: 0)
+        }
 
         // 1. GPU bit-exact Pillow BICUBIC resize + merge-block patch pack -> patchesBuf [N, 1536] half
         var hp = BicubicPassParams(
-            inSize: UInt32(inW), outSize: UInt32(bucket.width), otherDim: UInt32(inH),
-            ksize: UInt32(cachedHKsize), patchW: UInt32(bucket.patchW), patchH: UInt32(bucket.patchH)
+            inSize: UInt32(inW), outSize: UInt32(validBucket.width), otherDim: UInt32(inH),
+            ksize: UInt32(cachedHKsize), patchW: UInt32(validBucket.patchW), patchH: UInt32(validBucket.patchH)
         )
         enc.setComputePipelineState(pso.bicubicHorizPillow)
-        enc.setBuffer(rgbBuf!, offset: 0, index: 0)
-        enc.setBuffer(hXminBuf!, offset: 0, index: 1)
-        enc.setBuffer(hCntBuf!, offset: 0, index: 2)
-        enc.setBuffer(hCoeffBuf!, offset: 0, index: 3)
-        enc.setBuffer(horizBuf!, offset: 0, index: 4)
+        enc.setBuffer(stagedRGB, offset: 0, index: 0)
+        enc.setBuffer(hXmin, offset: 0, index: 1)
+        enc.setBuffer(hCnt, offset: 0, index: 2)
+        enc.setBuffer(hCoeff, offset: 0, index: 3)
+        enc.setBuffer(stagedHoriz, offset: 0, index: 4)
         enc.setBytes(&hp, length: MemoryLayout<BicubicPassParams>.stride, index: 5)
-        enc.dispatchThreads(MTLSize(width: bucket.width, height: inH, depth: 1),
+        enc.dispatchThreads(MTLSize(width: validBucket.width, height: inH, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
 
         var vp = BicubicPassParams(
-            inSize: UInt32(inH), outSize: UInt32(bucket.height), otherDim: UInt32(bucket.width),
-            ksize: UInt32(cachedVKsize), patchW: UInt32(bucket.patchW), patchH: UInt32(bucket.patchH)
+            inSize: UInt32(inH), outSize: UInt32(validBucket.height), otherDim: UInt32(validBucket.width),
+            ksize: UInt32(cachedVKsize), patchW: UInt32(validBucket.patchW), patchH: UInt32(validBucket.patchH)
         )
         enc.setComputePipelineState(pso.bicubicVertPackPillow)
-        enc.setBuffer(horizBuf!, offset: 0, index: 0)
-        enc.setBuffer(vXminBuf!, offset: 0, index: 1)
-        enc.setBuffer(vCntBuf!, offset: 0, index: 2)
-        enc.setBuffer(vCoeffBuf!, offset: 0, index: 3)
+        enc.setBuffer(stagedHoriz, offset: 0, index: 0)
+        enc.setBuffer(vXmin, offset: 0, index: 1)
+        enc.setBuffer(vCnt, offset: 0, index: 2)
+        enc.setBuffer(vCoeff, offset: 0, index: 3)
         enc.setBuffer(patchesBuf, offset: 0, index: 4)
         enc.setBytes(&vp, length: MemoryLayout<BicubicPassParams>.stride, index: 5)
-        enc.dispatchThreads(MTLSize(width: bucket.width, height: bucket.height, depth: 1),
+        enc.dispatchThreads(MTLSize(width: validBucket.width, height: validBucket.height, depth: 1),
                             threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
 
         // Helper for MPP FP16 -> FP32/FP16 GEMM (BM=128 on M5/M6 NAX for 2x weight reuse!)
@@ -367,9 +523,50 @@ public final class MetalVisionEncoder: @unchecked Sendable {
                    out32: xFP32, out16: outBuf, M: T, Ndim: 2560, K: 4096, mode: 4)
 
         enc.endEncoding()
+        return (cb, outBuf, validBucket)
+    }
+
+    /// Encode raw RGB `[inH, inW, 3]` UInt8 pixels into a GPU-resident `EncodedImageBuffer` `[numTokens, 2560]` FP16.
+    public func encode(
+        rgb: [UInt8],
+        width inW: Int,
+        height inH: Int,
+        bucket: VisionBucket
+    ) throws -> EncodedImageBuffer {
+        let (cb, outBuf, validBucket) = try encodeCommandBuffer(rgb: rgb, width: inW, height: inH, bucket: bucket)
+        defer { releaseOversizedTransients() }
         cb.commit()
         cb.waitUntilCompleted()
-        let gpuMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000.0
-        return EncodedImageBuffer(buffer: outBuf, bucket: bucket, gpuMs: gpuMs)
+        guard cb.status == .completed else {
+            throw VisionError.gpuExecutionFailed(
+                stage: "visionEncoder.encode",
+                status: cb.status,
+                underlying: cb.error?.localizedDescription
+            )
+        }
+        let gpuMs = max(0.0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0)
+        return EncodedImageBuffer(buffer: outBuf, bucket: validBucket, gpuMs: gpuMs)
+    }
+
+    /// Async GPU-non-blocking variant for Swift concurrency (`decideBatch` image requests).
+    internal func encodeAsync(
+        rgb: [UInt8],
+        width inW: Int,
+        height inH: Int,
+        bucket: VisionBucket
+    ) async throws -> EncodedImageBuffer {
+        let (cb, outBuf, validBucket) = try encodeCommandBuffer(rgb: rgb, width: inW, height: inH, bucket: bucket)
+        defer { releaseOversizedTransients() }
+        cb.commit()
+        await cb.completed()
+        guard cb.status == .completed else {
+            throw VisionError.gpuExecutionFailed(
+                stage: "visionEncoder.encodeAsync",
+                status: cb.status,
+                underlying: cb.error?.localizedDescription
+            )
+        }
+        let gpuMs = max(0.0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0)
+        return EncodedImageBuffer(buffer: outBuf, bucket: validBucket, gpuMs: gpuMs)
     }
 }
