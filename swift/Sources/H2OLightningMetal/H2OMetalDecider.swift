@@ -436,9 +436,7 @@ public final class H2OMetalDecider: @unchecked Sendable {
         return buf
     }
 
-    internal func commitAndCheck(_ cb: MTLCommandBuffer, stage: String) throws -> Double {
-        cb.commit()
-        cb.waitUntilCompleted()
+    internal static func verifyCommandBufferCompleted(_ cb: MTLCommandBuffer, stage: String) throws -> Double {
         guard cb.status == .completed else {
             throw EngineError.gpuExecutionFailed(
                 stage: stage,
@@ -449,17 +447,16 @@ public final class H2OMetalDecider: @unchecked Sendable {
         return max(0.0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0)
     }
 
+    internal func commitAndCheck(_ cb: MTLCommandBuffer, stage: String) throws -> Double {
+        cb.commit()
+        cb.waitUntilCompleted()
+        return try Self.verifyCommandBufferCompleted(cb, stage: stage)
+    }
+
     internal func commitAndAwaitCheck(_ cb: MTLCommandBuffer, stage: String) async throws -> Double {
         cb.commit()
         await cb.completed()
-        guard cb.status == .completed else {
-            throw EngineError.gpuExecutionFailed(
-                stage: stage,
-                status: cb.status,
-                underlying: cb.error?.localizedDescription
-            )
-        }
-        return max(0.0, (cb.gpuEndTime - cb.gpuStartTime) * 1000.0)
+        return try Self.verifyCommandBufferCompleted(cb, stage: stage)
     }
 
     // MARK: - Vision Encoding (Reusable GPU Handle)
