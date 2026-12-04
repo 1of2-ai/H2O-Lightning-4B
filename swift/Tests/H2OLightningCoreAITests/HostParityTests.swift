@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import H2OLightningCoreAI
+@testable import H2OLightningHost
 
 struct HostParityTests {
     static let repoRoot: URL = {

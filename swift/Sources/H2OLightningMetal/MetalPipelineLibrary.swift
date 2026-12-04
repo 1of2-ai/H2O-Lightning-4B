@@ -6,11 +6,19 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     public enum PipelineError: Error, LocalizedError {
         case metallibNotFound
         case missingFunction(String)
+        case compilationFailed(String, String)
+        case unsupportedSIMDWidth(String, Int)
 
         public var errorDescription: String? {
             switch self {
-            case .metallibNotFound: return "H2OLightningShaders.metallib not found in H2OLightningMetal bundle"
-            case .missingFunction(let n): return "Missing Metal kernel function '\(n)'"
+            case .metallibNotFound:
+                return "H2OLightningShaders.metallib not found in H2OLightningMetal bundle"
+            case .missingFunction(let n):
+                return "Missing Metal kernel function '\(n)'"
+            case .compilationFailed(let n, let msg):
+                return "Failed to compile Metal pipeline '\(n)': \(msg)"
+            case .unsupportedSIMDWidth(let n, let w):
+                return "Metal pipeline '\(n)' reported threadExecutionWidth=\(w) (expected 32)"
             }
         }
     }
@@ -78,7 +86,6 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
     public let fusedAddRMSNorm: MTLComputePipelineState
     public let vitAddBilinearPosEmbed: MTLComputePipelineState
     public let vitLayerNormFP32ToFP16: MTLComputePipelineState
-    public let castFP32ToFP16: MTLComputePipelineState
     public let bicubicHorizPillow: MTLComputePipelineState
     public let bicubicVertPackPillow: MTLComputePipelineState
 
@@ -97,7 +104,16 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
             guard let fn = lib.makeFunction(name: name) else {
                 throw PipelineError.missingFunction(name)
             }
-            return try device.makeComputePipelineState(function: fn)
+            let pso: MTLComputePipelineState
+            do {
+                pso = try device.makeComputePipelineState(function: fn)
+            } catch {
+                throw PipelineError.compilationFailed(name, error.localizedDescription)
+            }
+            guard pso.threadExecutionWidth == 32 else {
+                throw PipelineError.unsupportedSIMDWidth(name, pso.threadExecutionWidth)
+            }
+            return pso
         }
 
         self.gemmFP16MPP = try makePSO("gemm_fp16_mpp")
@@ -156,14 +172,13 @@ public final class MetalPipelineLibrary: @unchecked Sendable {
         self.fusedAddRMSNorm = try makePSO("fused_add_rmsnorm")
         self.vitAddBilinearPosEmbed = try makePSO("vit_add_bilinear_pos_embed")
         self.vitLayerNormFP32ToFP16 = try makePSO("vit_layernorm_fp32_to_fp16")
-        self.castFP32ToFP16 = try makePSO("cast_fp32_to_fp16")
         self.bicubicHorizPillow = try makePSO("bicubic_horiz_pillow")
         self.bicubicVertPackPillow = try makePSO("bicubic_vert_pack_pillow")
     }
 }
 
 // Shared C-ABI shader parameter structs (byte-exact mirror of MSL structs)
-public struct GemmParams {
+public struct GemmParams: Sendable {
     public var M: UInt32
     public var N: UInt32
     public var K: UInt32
@@ -173,7 +188,7 @@ public struct GemmParams {
     }
 }
 
-public struct QmmParams {
+public struct QmmParams: Sendable {
     public var M: UInt32
     public var N: UInt32
     public var K: UInt32
@@ -183,7 +198,7 @@ public struct QmmParams {
     }
 }
 
-public struct GdnParams {
+public struct GdnParams: Sendable {
     public var S: UInt32
     public var useCache: UInt32
     public var numChunks: UInt32
@@ -196,7 +211,7 @@ public struct GdnParams {
     }
 }
 
-public struct AttnParams {
+public struct AttnParams: Sendable {
     public var S: UInt32
     public var kvLen: UInt32
     public var kvStride: UInt32
@@ -212,7 +227,7 @@ public struct AttnParams {
     }
 }
 
-public struct VitAttnParams {
+public struct VitAttnParams: Sendable {
     public var N: UInt32
     public var numHeads: UInt32
     public var headDim: UInt32
@@ -221,7 +236,7 @@ public struct VitAttnParams {
     }
 }
 
-public struct EmbedParams {
+public struct EmbedParams: Sendable {
     public var S: UInt32
     public var H: UInt32
     public init(S: UInt32, H: UInt32 = 2560) {
@@ -229,7 +244,7 @@ public struct EmbedParams {
     }
 }
 
-public struct RmsNormParams {
+public struct RmsNormParams: Sendable {
     public var S: UInt32
     public var H: UInt32
     public var addDelta: UInt32
@@ -242,7 +257,7 @@ public struct RmsNormParams {
     }
 }
 
-public struct VitPosParams {
+public struct VitPosParams: Sendable {
     public var N: UInt32
     public var dim: UInt32
     public init(N: UInt32, dim: UInt32 = 1024) {
@@ -250,7 +265,7 @@ public struct VitPosParams {
     }
 }
 
-public struct VitLNParams {
+public struct VitLNParams: Sendable {
     public var N: UInt32
     public var dim: UInt32
     public var eps: Float
@@ -259,7 +274,7 @@ public struct VitLNParams {
     }
 }
 
-public struct BicubicPassParams {
+public struct BicubicPassParams: Sendable {
     public var inSize: UInt32
     public var outSize: UInt32
     public var otherDim: UInt32

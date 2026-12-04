@@ -170,7 +170,7 @@ kernel void NAME( \
     ); \
     matmul2d<desc, execution_simdgroups<4>> op; \
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
-    threadgroup half bTile[64 * 64]; \
+    alignas(8) threadgroup half bTile[64 * 64]; \
     tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tB(bTile, extents<int32_t, 64, 64>()); \
     auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \
     _Pragma("clang loop unroll(full)") \
@@ -181,13 +181,14 @@ kernel void NAME( \
     const int gSub = (colL >= 32) ? 1 : 0; \
     const int r0 = (int)(tid >> 2); \
     for (int g = 0; g < nGroups; g += 2) { \
+        if (g > 0) threadgroup_barrier(mem_flags::mem_threadgroup); \
         const int k = g << 5; \
         _Pragma("clang loop unroll(full)") \
         for (int pass = 0; pass < 2; ++pass) { \
             const int rowL = r0 + pass * 32; \
             const int rowG = n0 + rowL; \
             threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(bTile + rowL * 64 + colL); \
-            if (rowG < N) { \
+            if (rowG < N && (g + gSub) < nGroups) { \
                 half sc = Scales[rowG * nGroups + g + gSub]; \
                 const device char4* src = reinterpret_cast<const device char4*>(Wq + rowG * K + k + colL); \
                 dst[0] = half4(src[0]) * sc; \
@@ -202,7 +203,6 @@ kernel void NAME( \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         auto sA = tA.slice(k, m0); \
         op.run(sA, tB, cT); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
     const bool addRes = (p.addResidual != 0); \
     _Pragma("clang loop unroll(full)") \
@@ -251,7 +251,7 @@ kernel void NAME( \
     ); \
     matmul2d<desc, execution_simdgroups<4>> op; \
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
-    threadgroup half bTile[64 * 64]; \
+    alignas(8) threadgroup half bTile[64 * 64]; \
     tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tB(bTile, extents<int32_t, 64, 64>()); \
     auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>(); \
     _Pragma("clang loop unroll(full)") \
@@ -262,13 +262,14 @@ kernel void NAME( \
     const int gSub = (colL >= 32) ? 1 : 0; \
     const int r0 = (int)(tid >> 2); \
     for (int g = 0; g < nGroups; g += 2) { \
+        if (g > 0) threadgroup_barrier(mem_flags::mem_threadgroup); \
         const int k = g << 5; \
         _Pragma("clang loop unroll(full)") \
         for (int pass = 0; pass < 2; ++pass) { \
             const int rowL = r0 + pass * 32; \
             const int rowG = n0 + rowL; \
             threadgroup half4* dst = reinterpret_cast<threadgroup half4*>(bTile + rowL * 64 + colL); \
-            if (rowG < N) { \
+            if (rowG < N && (g + gSub) < nGroups) { \
                 half2 sm = ScaleMin[rowG * nGroups + g + gSub]; \
                 half sc = sm.x, mn = sm.y; \
                 uint2 pk = *reinterpret_cast<const device uint2*>(Wq + rowG * K2 + ((k + colL) >> 1)); \
@@ -285,7 +286,6 @@ kernel void NAME( \
         threadgroup_barrier(mem_flags::mem_threadgroup); \
         auto sA = tA.slice(k, m0); \
         op.run(sA, tB, cT); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
     const bool addRes = (p.addResidual != 0); \
     _Pragma("clang loop unroll(full)") \
@@ -335,8 +335,8 @@ kernel void NAME( \
     ); \
     matmul2d<desc, execution_simdgroups<4>> op; \
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
-    threadgroup half bGate[64 * 64]; \
-    threadgroup half bUp[64 * 64]; \
+    alignas(8) threadgroup half bGate[64 * 64]; \
+    alignas(8) threadgroup half bUp[64 * 64]; \
     tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBg(bGate, extents<int32_t, 64, 64>()); \
     tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBu(bUp, extents<int32_t, 64, 64>()); \
     auto cGate = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBg), float>(); \
@@ -349,6 +349,7 @@ kernel void NAME( \
     const int gSub = (colL >= 32) ? 1 : 0; \
     const int r0 = (int)(tid >> 2); \
     for (int g = 0; g < nGroups; g += 2) { \
+        if (g > 0) threadgroup_barrier(mem_flags::mem_threadgroup); \
         const int k = g << 5; \
         _Pragma("clang loop unroll(full)") \
         for (int pass = 0; pass < 2; ++pass) { \
@@ -356,7 +357,7 @@ kernel void NAME( \
             const int rowG = n0 + rowL; \
             threadgroup half4* dg = reinterpret_cast<threadgroup half4*>(bGate + rowL * 64 + colL); \
             threadgroup half4* du = reinterpret_cast<threadgroup half4*>(bUp   + rowL * 64 + colL); \
-            if (rowG < N) { \
+            if (rowG < N && (g + gSub) < nGroups) { \
                 half scg = Sg[rowG * nGroups + g + gSub]; \
                 half scu = Su[rowG * nGroups + g + gSub]; \
                 const device char4* sg = reinterpret_cast<const device char4*>(Wg + rowG * K + k + colL); \
@@ -374,7 +375,6 @@ kernel void NAME( \
         auto sA = tA.slice(k, m0); \
         op.run(sA, tBg, cGate); \
         op.run(sA, tBu, cUp); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
     _Pragma("clang loop unroll(full)") \
     for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
@@ -418,8 +418,8 @@ kernel void NAME( \
     ); \
     matmul2d<desc, execution_simdgroups<4>> op; \
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(K, M)); \
-    threadgroup half bGate[64 * 64]; \
-    threadgroup half bUp[64 * 64]; \
+    alignas(8) threadgroup half bGate[64 * 64]; \
+    alignas(8) threadgroup half bUp[64 * 64]; \
     tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBg(bGate, extents<int32_t, 64, 64>()); \
     tensor<threadgroup half, extents<int32_t, 64, 64>, tensor_inline> tBu(bUp, extents<int32_t, 64, 64>()); \
     auto cGate = op.get_destination_cooperative_tensor<decltype(tA), decltype(tBg), float>(); \
@@ -432,6 +432,7 @@ kernel void NAME( \
     const int gSub = (colL >= 32) ? 1 : 0; \
     const int r0 = (int)(tid >> 2); \
     for (int g = 0; g < nGroups; g += 2) { \
+        if (g > 0) threadgroup_barrier(mem_flags::mem_threadgroup); \
         const int k = g << 5; \
         _Pragma("clang loop unroll(full)") \
         for (int pass = 0; pass < 2; ++pass) { \
@@ -439,7 +440,7 @@ kernel void NAME( \
             const int rowG = n0 + rowL; \
             threadgroup half4* dg = reinterpret_cast<threadgroup half4*>(bGate + rowL * 64 + colL); \
             threadgroup half4* du = reinterpret_cast<threadgroup half4*>(bUp   + rowL * 64 + colL); \
-            if (rowG < N) { \
+            if (rowG < N && (g + gSub) < nGroups) { \
                 half2 smg = Sg[rowG * nGroups + g + gSub]; \
                 half2 smu = Su[rowG * nGroups + g + gSub]; \
                 uint2 pkg = *reinterpret_cast<const device uint2*>(Wg + rowG * K2 + ((k + colL) >> 1)); \
@@ -463,7 +464,6 @@ kernel void NAME( \
         auto sA = tA.slice(k, m0); \
         op.run(sA, tBg, cGate); \
         op.run(sA, tBu, cUp); \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
     _Pragma("clang loop unroll(full)") \
     for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
@@ -581,6 +581,7 @@ kernel void NAME( \
     threadgroup float rowSumA[BM]; \
     constexpr int rowsPerSg = BM / 4; \
     for (int g = 0; g < nGroups; ++g) { \
+        if (g > 0) threadgroup_barrier(mem_flags::mem_threadgroup); \
         const int k = g << 5; \
         _Pragma("clang loop unroll(full)") \
         for (int rr = 0; rr < rowsPerSg; ++rr) { \
@@ -606,7 +607,6 @@ kernel void NAME( \
                 cAcc[i] = fma(cTmp[i], float(sm.x), fma(rowSumA[ml], float(sm.y), cAcc[i])); \
             } \
         } \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
     } \
     const bool addRes = (p.addResidual != 0); \
     _Pragma("clang loop unroll(full)") \
@@ -661,18 +661,25 @@ kernel void NAME( \
         auto sA = tA.slice(g << 5, m0); \
         auto sWg = tWg.slice(g << 5, n0); \
         auto sWu = tWu.slice(g << 5, n0); \
-        auto tG = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWg), float>(); \
-        auto tU = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWu), float>(); \
-        op.run(sA, sWg, tG); \
-        op.run(sA, sWu, tU); \
+        auto cTmp = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWg), float>(); \
+        op.run(sA, sWg, cTmp); \
         _Pragma("clang loop unroll(full)") \
         for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
             if (!cGate.is_valid_element(i)) continue; \
             auto idx = cGate.get_multidimensional_index(i); \
             int n = n0 + (int)idx[0]; \
             if (n < N) { \
-                cGate[i] = fma(tG[i], float(Sg[n * nGroups + g]), cGate[i]); \
-                cUp[i]   = fma(tU[i], float(Su[n * nGroups + g]), cUp[i]); \
+                cGate[i] = fma(cTmp[i], float(Sg[n * nGroups + g]), cGate[i]); \
+            } \
+        } \
+        op.run(sA, sWu, cTmp); \
+        _Pragma("clang loop unroll(full)") \
+        for (uint16_t i = 0; i < cUp.get_capacity(); ++i) { \
+            if (!cUp.is_valid_element(i)) continue; \
+            auto idx = cUp.get_multidimensional_index(i); \
+            int n = n0 + (int)idx[0]; \
+            if (n < N) { \
+                cUp[i] = fma(cTmp[i], float(Su[n * nGroups + g]), cUp[i]); \
             } \
         } \
     } \
@@ -727,6 +734,7 @@ kernel void NAME( \
     threadgroup float rowSumA[BM]; \
     constexpr int rowsPerSg = BM / 4; \
     for (int g = 0; g < nGroups; ++g) { \
+        if (g > 0) threadgroup_barrier(mem_flags::mem_threadgroup); \
         const int k = g << 5; \
         _Pragma("clang loop unroll(full)") \
         for (int rr = 0; rr < rowsPerSg; ++rr) { \
@@ -740,10 +748,8 @@ kernel void NAME( \
         auto sA = tA.slice(k, m0); \
         auto sWg = tWg.slice(k, n0); \
         auto sWu = tWu.slice(k, n0); \
-        auto tG = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWg), float>(); \
-        auto tU = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWu), float>(); \
-        op.run(sA, sWg, tG); \
-        op.run(sA, sWu, tU); \
+        auto cTmp = op.get_destination_cooperative_tensor<decltype(tA), decltype(tWg), float>(); \
+        op.run(sA, sWg, cTmp); \
         _Pragma("clang loop unroll(full)") \
         for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \
             if (!cGate.is_valid_element(i)) continue; \
@@ -752,13 +758,21 @@ kernel void NAME( \
             int ml = (int)idx[1]; \
             if (n < N) { \
                 half2 smg = Sg[n * nGroups + g]; \
-                half2 smu = Su[n * nGroups + g]; \
-                float rs = rowSumA[ml]; \
-                cGate[i] = fma(tG[i], float(smg.x), fma(rs, float(smg.y), cGate[i])); \
-                cUp[i]   = fma(tU[i], float(smu.x), fma(rs, float(smu.y), cUp[i])); \
+                cGate[i] = fma(cTmp[i], float(smg.x), fma(rowSumA[ml], float(smg.y), cGate[i])); \
             } \
         } \
-        threadgroup_barrier(mem_flags::mem_threadgroup); \
+        op.run(sA, sWu, cTmp); \
+        _Pragma("clang loop unroll(full)") \
+        for (uint16_t i = 0; i < cUp.get_capacity(); ++i) { \
+            if (!cUp.is_valid_element(i)) continue; \
+            auto idx = cUp.get_multidimensional_index(i); \
+            int n = n0 + (int)idx[0]; \
+            int ml = (int)idx[1]; \
+            if (n < N) { \
+                half2 smu = Su[n * nGroups + g]; \
+                cUp[i] = fma(cTmp[i], float(smu.x), fma(rowSumA[ml], float(smu.y), cUp[i])); \
+            } \
+        } \
     } \
     _Pragma("clang loop unroll(full)") \
     for (uint16_t i = 0; i < cGate.get_capacity(); ++i) { \

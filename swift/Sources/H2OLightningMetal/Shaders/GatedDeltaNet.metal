@@ -173,8 +173,8 @@ kernel void gdn_chunk_wy_prepare(
     if (t0 >= p.S) return;
     const int len = (int)min(64u, p.S - t0);
 
-    threadgroup float A[64 * 64];     // 16 KB: K@K^T -> (I+A) -> M=(I+A)^{-1} -> Q@K^T
-    threadgroup float tmp[64 * 32];   // 8 KB: tiled K/V/Q loads & block-inverse scratch
+    alignas(16) threadgroup float A[64 * 64];     // 16 KB: K@K^T -> (I+A) -> M=(I+A)^{-1} -> Q@K^T
+    alignas(16) threadgroup float tmp[64 * 32];   // 8 KB: tiled K/V/Q loads & block-inverse scratch
     threadgroup float gc[64];         // 256 B
     threadgroup float bt[64];         // 256 B
     threadgroup float negI[64];       // 256 B (-I_8 for MMA sign flip)
@@ -608,15 +608,16 @@ kernel void gdn_chunk_recurrence(
         }
     }
 
-    threadgroup float Vnew[64 * 32];   // 8 KB: u_t = U_t - W_t @ S
-    threadgroup float X_sh[16 * 128];  // 8 KB: reused for W, Q, diag_decay, K_dec, and inter/intra combine
+    alignas(16) threadgroup float Vnew[64 * 32];   // 8 KB: u_t = U_t - W_t @ S
+    alignas(16) threadgroup float X_sh[16 * 128];  // 8 KB: reused for W, Q, diag_decay, K_dec, and inter/intra combine
     // Total shared memory = EXACT 16,384 B (16.0 KB -> 2x threadgroup occupancy on all 32 KB Apple GPUs!)
 
     for (uint c = 0; c < p.numChunks; ++c) {
         const uint t0 = c * 64u;
+        if (t0 >= p.S) break;
         const int len = (int)min(64u, p.S - t0);
         const bool stateIsZero = (c == 0u && p.useCache == 0u);
-        const bool needStateUpdate = (p.useCache == 1u) || (c + 1u < p.numChunks);
+        const bool needStateUpdate = (p.useCache == 1u) || (t0 + 64u < p.S);
 
         // (a) Vnew[0..len-1, 0..31] = U - W @ S (if stateIsZero -> just load U directly!)
         if (stateIsZero) {
@@ -938,8 +939,8 @@ kernel void gdn_chunk_wy_prepare_mpp(
     if (t0 >= p.S) return;
     const int len = (int)min(64u, p.S - t0);
 
-    threadgroup float A[64 * 64];     // 16 KB: K@K^T -> (I+A) -> M=(I+A)^{-1}
-    threadgroup float tmp[64 * 32];   // 8 KB: tiled K/V/Q loads & inversion merge scratch
+    alignas(16) threadgroup float A[64 * 64];     // 16 KB: K@K^T -> (I+A) -> M=(I+A)^{-1}
+    alignas(16) threadgroup float tmp[64 * 32];   // 8 KB: tiled K/V/Q loads & inversion merge scratch
     threadgroup float gc[64];         // 256 B
     threadgroup float bt[64];         // 256 B
     threadgroup float gc_half0;       // 4 B
@@ -1234,9 +1235,9 @@ kernel void gdn_chunk_recurrence_mpp(
     const uint kh = vh >> 1;    // 0..15
     const uint v0 = vb * 32u;
 
-    threadgroup float S_sh[128 * 32];  // 16 KB: recurrent state slice S[128][32]
-    threadgroup float Vnew[64 * 32];   // 8 KB: u_t = U_t - W_t @ S
-    threadgroup float X_sh[16 * 64];   // 4 KB: W/Q/QK/K_dec 16x64 staging tile
+    alignas(16) threadgroup float S_sh[128 * 32];  // 16 KB: recurrent state slice S[128][32]
+    alignas(16) threadgroup float Vnew[64 * 32];   // 8 KB: u_t = U_t - W_t @ S
+    alignas(16) threadgroup float X_sh[16 * 64];   // 4 KB: W/Q/QK/K_dec 16x64 staging tile
 
     if (p.useCache != 0u) {
         const uint rsBase = vh * (128u * 128u) + v0;
@@ -1269,9 +1270,10 @@ kernel void gdn_chunk_recurrence_mpp(
 
     for (uint c = 0; c < p.numChunks; ++c) {
         const uint t0 = c * 64u;
+        if (t0 >= p.S) break;
         const int len = (int)min(64u, p.S - t0);
         const bool stateIsZero = (c == 0u && p.useCache == 0u);
-        const bool needStateUpdate = (p.useCache == 1u) || (c + 1u < p.numChunks);
+        const bool needStateUpdate = (p.useCache == 1u) || (t0 + 64u < p.S);
 
         // (a) Vnew[0..len-1, 0..31] = U - W @ S
         if (stateIsZero) {

@@ -40,7 +40,7 @@ Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** infe
 
 | Gate | Scope | Metal Standard (`q4q8`) | Metal Compact (`q4_compact`) | Core AI Reference | Receipt |
 |---|---|---|---|---|---|
-| **M0 / M1 / XC** | Affine quant + 23 Swift kernel, occupancy, memory & M1–M6 profile tests | **23/23 Swift PASS** (`GDN 2.79e-9`, `GDN MPP 0.00e+00`, `FA2 LowReg 0.00e+00`, `Split-K 2.38e-7`, `NAX uint4b < 9.8e-4`, cross-chip `maxDP ≤ 4.3e-5`) | **Gate M0 PASS** (`dev 9/9`, `mean_raw_dp = 0.0049`) | 8/8 pytest + 6/6 Swift Host PASS | `work/gate_m0_affine_q4_all.json` |
+| **M0 / M1 / XC** | Affine quant + 31 Swift kernel, hardening, occupancy, memory & M1–M6 profile tests | **31/31 Swift PASS** (`GDN 2.79e-9`, `GDN MPP 0.00e+00`, `FA2 LowReg 0.00e+00`, `Split-K 2.38e-7`, `NAX uint4b < 9.8e-4`, cross-chip `maxDP ≤ 4.3e-5`) | **Gate M0 PASS** (`dev 9/9`, `mean_raw_dp = 0.0049`) | 8/8 pytest + 6/6 Swift Host PASS | `work/gate_m0_affine_q4_all.json` |
 | **G1 / M-G1** | 6-bucket Vision Tower vs HF FP32 | Worst img cos **`0.999971`**, worst row **`0.9973`**, `48.0 / 130.6 / 289.1 ms` | Shared identical FP16 vision tower | Worst img cos `1.000000` | `receipts/gate_metal_vision_g1.json` |
 | **G2 / M-G2** | Official H2O two-way startup probe | `sep = 0.2270`, `drift_raw = 0.0158`, `drift_yfr = 0.0167`, `repeat_bit_equal = true` | `sep = 0.2175`, `drift_raw = 0.0287`, `drift_yfr = 0.0349`, `repeat_bit_equal = true` | `sep = 0.2067`, `drift_raw = 0.0187` | `receipts/gate_metal_all.json` / `gate_metal_compact_all.json` |
 | **G3 / M-G3 (`dev`)** | 10 text + 16:9/9:16 + 4-image + 2,681-tok + IDK + escape | **`10/10`** argmax, mean `raw_dp = 0.0058` | **`10/10`** argmax, mean **`raw_dp = 0.0049`** | `10/10` argmax, mean `raw_dp = 0.0072` | `receipts/gate_metal_*all.json` |
@@ -87,7 +87,7 @@ let box = try decider.localizeBox(instructions: "the blue Retry Payment button",
 # Recompile Metal 4.0 + MPP shader library (macOS 26.2+) and verify M1..M6 offline translation
 ./swift/build_metallib.sh --verify-archs
 
-# Run all 23 Swift unit, kernel, occupancy, memory-budget & cross-chip parity tests
+# Run all 31 Swift unit, kernel, hardening, occupancy, memory-budget & cross-chip parity tests
 cd swift && swift test
 
 # Build release CLI and benchmark either bundle (optional --profile & --nax-mode flags)

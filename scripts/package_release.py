@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_REPO = "h2oai/h2o-lightning-4b"
@@ -105,11 +107,38 @@ def write_sha256sums(bundle_dir: Path, symlink_extras: list[tuple[Path, str]] | 
     return len(lines)
 
 
+def read_h2ometal_header(path: Path) -> dict[str, Any]:
+    with path.open("rb") as f:
+        prefix = f.read(32)
+        if len(prefix) != 32 or prefix[:8] != b"H2OMETL1":
+            raise ValueError(f"Invalid .h2ometal magic in {path}")
+        header_len, data_offset, total_bytes = struct.unpack("<QQQ", prefix[8:32])
+        if header_len == 0 or 32 + header_len > data_offset:
+            raise ValueError(f"Corrupt .h2ometal header framing in {path}")
+        raw_header = f.read(header_len)
+        if len(raw_header) != header_len:
+            raise ValueError(f"Truncated .h2ometal header in {path}")
+    header = json.loads(raw_header.decode("utf-8"))
+    if not isinstance(header, dict):
+        raise ValueError(f"Non-object .h2ometal header in {path}")
+    actual_size = path.stat().st_size
+    if total_bytes != actual_size:
+        raise ValueError(f".h2ometal total_bytes={total_bytes} != file size {actual_size} in {path}")
+    return header
+
+
 def copy_sanitized_receipt(src: Path, dst: Path) -> None:
     if src.name == "gate_vision_g1.json":
         data = json.loads(src.read_text(encoding="utf-8"))
         if isinstance(data.get("asset"), str):
             data["asset"] = f"assets/{Path(data['asset']).name}"
+        dst.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    elif src.name.startswith("gate_metal") and src.suffix == ".json":
+        data = json.loads(src.read_text(encoding="utf-8"))
+        if isinstance(data.get("weights"), str):
+            w_path = Path(data["weights"])
+            if w_path.is_absolute():
+                data["weights"] = w_path.name
         dst.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     else:
         shutil.copy2(src, dst)
@@ -176,6 +205,15 @@ def package_metal(
     if not weights_src.exists():
         raise FileNotFoundError(f"Missing Metal weights archive: {weights_src}")
 
+    expected_recipe = "affine_q4_all_g32" if compact else "affine_q4_q8_g32"
+    header = read_h2ometal_header(weights_src)
+    actual_recipe = header.get("recipe")
+    if actual_recipe != expected_recipe:
+        raise ValueError(
+            f"Weights recipe mismatch for {bundle_name}: {weights_src.name} has "
+            f"recipe='{actual_recipe}' (expected '{expected_recipe}')"
+        )
+
     if rel.exists():
         shutil.rmtree(rel)
     rel.mkdir(parents=True)
@@ -192,7 +230,7 @@ def package_metal(
     if materialize:
         link_or_copy_file(weights_src, rel / weights_src.name)
     else:
-        (rel / weights_src.name).symlink_to(weights_src)
+        (rel / weights_src.name).symlink_to(os.path.relpath(weights_src, rel))
         symlink_extras.append((weights_src, weights_src.name))
     w_bytes = weights_src.stat().st_size
 
@@ -303,7 +341,7 @@ def package_coreai(
         if materialize:
             materialize_tree(src, assets_dir / name)
         else:
-            (assets_dir / name).symlink_to(src)
+            (assets_dir / name).symlink_to(os.path.relpath(src, assets_dir))
             for inner in sorted(src.rglob("*")):
                 if inner.is_file():
                     symlink_extras.append((inner, f"assets/{name}/{inner.relative_to(src).as_posix()}"))

@@ -1,73 +1,279 @@
 import Foundation
-import H2OLightningCoreAI
 import H2OLightningMetal
+#if canImport(CoreAI)
+import H2OLightningCoreAI
+#endif
 
 @main
 struct H2OLightningCLI {
+    enum CLIError: Error, LocalizedError {
+        case invalidArguments(String)
+        case invalidManifest(String)
+        case unsupportedBackend(String)
+        case ioError(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidArguments(let msg): return msg
+            case .invalidManifest(let msg): return "Invalid manifest: \(msg)"
+            case .unsupportedBackend(let msg): return msg
+            case .ioError(let msg): return msg
+            }
+        }
+    }
+
+    struct ParsedArgs {
+        let command: String
+        let backend: String
+        let bundlePath: String?
+        let modelDirPath: String?
+        let weightsPath: String?
+        let profileName: String?
+        let naxModeName: String
+        let manifestPath: String?
+        let outPath: String?
+        let imagePath: String?
+        let backbonePath: String?
+        let metadataPath: String?
+        let visionPath: String?
+        let highRes: Bool
+    }
+
+    static let usageText = """
+    Usage:
+      h2o-lightning-cli <probe|gate-g5|bench> [--backend metal] (--bundle <dir> | --model-dir <dir> --weights <path.h2ometal>)
+                        [--profile auto|\(MetalDeviceProfile.Preset.allCases.map(\.rawValue).joined(separator: "|"))]
+                        [--nax-mode auto|native|tiled] [--high-res] [--manifest <path>] [--image <path>] [--out <path>]
+      h2o-lightning-cli <probe|gate-g5> --backend coreai (--bundle <dir> | --model-dir <dir> --backbone <path> --metadata <path> [--vision <path>])
+                        [--high-res] [--manifest <path>] [--out <path>]
+    """
+
     static func main() async {
         do {
             try await run(args: Array(CommandLine.arguments.dropFirst()))
         } catch {
-            fputs("ERROR: \(error)\n", stderr)
+            fputs("ERROR: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
     }
 
-    static func argValue(_ flag: String, in args: [String]) -> String? {
-        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
-        return args[idx + 1]
+    static func parseArgs(_ args: [String]) throws -> ParsedArgs? {
+        if args.isEmpty || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+            return nil
+        }
+        let cmd = args[0]
+        guard cmd == "probe" || cmd == "gate-g5" || cmd == "bench" else {
+            throw CLIError.invalidArguments("Unknown command '\(cmd)'. Expected one of: probe, gate-g5, bench.\n\n\(usageText)")
+        }
+
+        let valueFlags: Set<String> = [
+            "--backend", "--bundle", "--model-dir", "--weights", "--profile",
+            "--nax-mode", "--manifest", "--out", "--image",
+            "--backbone", "--metadata", "--vision",
+        ]
+        var values = [String: String]()
+        var highRes = false
+
+        var i = 1
+        while i < args.count {
+            let tok = args[i]
+            if tok == "--help" || tok == "-h" {
+                return nil
+            }
+            if tok == "--high-res" {
+                highRes = true
+                i += 1
+                continue
+            }
+
+            let flag: String
+            let val: String
+            if let eq = tok.firstIndex(of: "=") {
+                flag = String(tok[..<eq])
+                val = String(tok[tok.index(after: eq)...])
+                guard valueFlags.contains(flag) else {
+                    throw CLIError.invalidArguments("Unknown flag '\(flag)'.\n\n\(usageText)")
+                }
+                guard !val.isEmpty else {
+                    throw CLIError.invalidArguments("Flag '\(flag)' requires a non-empty value.")
+                }
+                i += 1
+            } else if valueFlags.contains(tok) {
+                flag = tok
+                guard i + 1 < args.count else {
+                    throw CLIError.invalidArguments("Flag '\(flag)' requires a value.")
+                }
+                let nextTok = args[i + 1]
+                if nextTok == "--help" || nextTok == "-h" || nextTok == "--high-res" || valueFlags.contains(nextTok) {
+                    throw CLIError.invalidArguments("Flag '\(flag)' requires a value (got flag '\(nextTok)').")
+                }
+                val = nextTok
+                i += 2
+            } else {
+                throw CLIError.invalidArguments("Unknown argument '\(tok)'.\n\n\(usageText)")
+            }
+
+            guard values[flag] == nil else {
+                throw CLIError.invalidArguments("Duplicate flag '\(flag)'.")
+            }
+            values[flag] = val
+        }
+
+        let backend: String
+        if let explicit = values["--backend"] {
+            backend = explicit
+        } else if values["--weights"] != nil {
+            backend = "metal"
+        } else if values["--backbone"] != nil || values["--metadata"] != nil {
+            backend = "coreai"
+        } else if let bundlePath = values["--bundle"] {
+            backend = detectBundleBackend(bundlePath)
+        } else {
+            backend = "metal"
+        }
+
+        guard backend == "metal" || backend == "coreai" else {
+            throw CLIError.invalidArguments("Invalid --backend '\(backend)' (expected 'metal' or 'coreai').")
+        }
+        if backend == "coreai" && cmd == "bench" {
+            throw CLIError.invalidArguments("Subcommand 'bench' is only supported with --backend metal.")
+        }
+
+        // Pre-flight output directory and input file validation before initializing GPU
+        if let outPath = values["--out"] {
+            let parent = URL(fileURLWithPath: outPath).deletingLastPathComponent()
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: parent.path, isDirectory: &isDir), isDir.boolValue else {
+                throw CLIError.ioError("Output directory does not exist: \(parent.path)")
+            }
+        }
+        if cmd == "gate-g5" {
+            let mPath = values["--manifest"] ?? (backend == "metal" ? "work/fixtures/manifest_ordered.json" : "work/fixtures/manifest.json")
+            guard FileManager.default.fileExists(atPath: mPath) else {
+                throw CLIError.ioError("Manifest file not found: \(mPath)")
+            }
+        }
+        if cmd == "bench" {
+            let imgPath = values["--image"] ?? "work/fixtures/images/dev_checkout_ui.png"
+            guard FileManager.default.fileExists(atPath: imgPath) else {
+                throw CLIError.ioError("Benchmark image not found: \(imgPath)")
+            }
+        }
+
+        return ParsedArgs(
+            command: cmd,
+            backend: backend,
+            bundlePath: values["--bundle"],
+            modelDirPath: values["--model-dir"],
+            weightsPath: values["--weights"],
+            profileName: values["--profile"],
+            naxModeName: values["--nax-mode"] ?? "auto",
+            manifestPath: values["--manifest"],
+            outPath: values["--out"],
+            imagePath: values["--image"],
+            backbonePath: values["--backbone"],
+            metadataPath: values["--metadata"],
+            visionPath: values["--vision"],
+            highRes: highRes
+        )
+    }
+
+    private static func detectBundleBackend(_ bundlePath: String) -> String {
+        let fm = FileManager.default
+        if let items = try? fm.contentsOfDirectory(atPath: bundlePath) {
+            if items.contains(where: { $0.hasSuffix(".h2ometal") }) {
+                return "metal"
+            }
+            if items.contains("backbone_metadata.json") || items.contains("assets") {
+                return "coreai"
+            }
+        }
+        return "metal"
     }
 
     static func run(args: [String]) async throws {
-        guard let cmd = args.first else {
-            print("""
-            Usage:
-              h2o-lightning-cli <probe|gate-g5|bench> --backend metal (--bundle <dir> | --model-dir <dir> --weights <path.h2ometal>) [--profile auto|m1-base|m1-max|m4-base|m4-max|m5-base|m5-max|m5-ultra|m6-base] [--nax-mode auto|native|tiled] [--high-res] [--manifest <path>] [--out <path>]
-              h2o-lightning-cli <probe|gate-g5> --backend coreai (--bundle <dir> | --model-dir <dir> --backbone <path> --metadata <path> [--vision <path>]) [--high-res] [--manifest <path>] [--out <path>]
-            """)
+        guard let parsed = try parseArgs(args) else {
+            print(usageText)
             exit(0)
         }
-        let backend = argValue("--backend", in: args) ?? (argValue("--weights", in: args) != nil ? "metal" : "coreai")
-        if backend == "metal" {
-            try await runMetal(cmd: cmd, args: args)
+        if parsed.backend == "metal" {
+            try await runMetal(parsed: parsed)
         } else {
+            #if canImport(CoreAI)
             if #available(macOS 27.0, *) {
-                try await runCoreAI(cmd: cmd, args: args)
+                try await runCoreAI(parsed: parsed)
             } else {
-                throw NSError(
-                    domain: "H2OLightningCLI", code: 2,
-                    userInfo: [NSLocalizedDescriptionKey: "The --backend coreai reference engine requires macOS 27.0+. Use --backend metal on macOS 26.2+."]
-                )
+                throw CLIError.unsupportedBackend("The --backend coreai reference engine requires macOS 27.0+. Use --backend metal on macOS 26.2+.")
             }
+            #else
+            throw CLIError.unsupportedBackend("This binary was built without CoreAI.framework (macOS 26.2 SDK). Use --backend metal.")
+            #endif
+        }
+    }
+
+    // MARK: - JSON Sanitization & Atomic Emission
+
+    static func sanitizeJSON(_ value: Any) -> Any {
+        if let d = value as? Double {
+            return d.isFinite ? d : NSNull()
+        }
+        if let f = value as? Float {
+            return f.isFinite ? Double(f) : NSNull()
+        }
+        if let dict = value as? [String: Any] {
+            var out = [String: Any](minimumCapacity: dict.count)
+            for (k, v) in dict {
+                out[k] = sanitizeJSON(v)
+            }
+            return out
+        }
+        if let arr = value as? [Any] {
+            return arr.map { sanitizeJSON($0) }
+        }
+        return value
+    }
+
+    static func emitJSON(_ object: Any, to outPath: String?, summary: String? = nil) throws {
+        let sanitized = sanitizeJSON(object)
+        let data = try JSONSerialization.data(withJSONObject: sanitized, options: [.prettyPrinted, .sortedKeys])
+        if let outPath = outPath {
+            try data.write(to: URL(fileURLWithPath: outPath), options: .atomic)
+            if let summary = summary {
+                print(summary)
+            } else {
+                print("Wrote JSON output to \(outPath)")
+            }
+        } else {
+            print(String(decoding: data, as: UTF8.self))
         }
     }
 
     // MARK: - Pure Metal Backend
 
-    static func runMetal(cmd: String, args: [String]) async throws {
-        let tInit = ContinuousClock.now
-        let highRes = args.contains("--high-res")
-        let naxModeStr = argValue("--nax-mode", in: args) ?? "auto"
-        guard let naxMode = MetalDeviceProfile.NAXKernelMode(rawValue: naxModeStr) else {
-            throw NSError(domain: "H2OLightningCLI", code: 3, userInfo: [NSLocalizedDescriptionKey: "Invalid --nax-mode '\(naxModeStr)' (expected auto|native|tiled)"])
+    static func runMetal(parsed: ParsedArgs) async throws {
+        guard let naxMode = MetalDeviceProfile.NAXKernelMode(rawValue: parsed.naxModeName) else {
+            throw CLIError.invalidArguments("Invalid --nax-mode '\(parsed.naxModeName)' (expected auto|native|tiled).")
         }
         var overrideProfile: MetalDeviceProfile? = nil
-        if let profStr = argValue("--profile", in: args), profStr != "auto" {
+        if let profStr = parsed.profileName, profStr != "auto" {
             guard let preset = MetalDeviceProfile.Preset(rawValue: profStr) else {
-                throw NSError(domain: "H2OLightningCLI", code: 4, userInfo: [NSLocalizedDescriptionKey: "Invalid --profile '\(profStr)'"])
+                let valid = MetalDeviceProfile.Preset.allCases.map(\.rawValue).joined(separator: ", ")
+                throw CLIError.invalidArguments("Invalid --profile '\(profStr)' (expected auto or one of: \(valid)).")
             }
             overrideProfile = MetalDeviceProfile.preset(preset, naxMode: naxMode)
         }
+
+        let tInit = ContinuousClock.now
         let decider: H2OMetalDecider
-        if let bundlePath = argValue("--bundle", in: args) {
+        if let bundlePath = parsed.bundlePath {
             decider = try H2OMetalDecider(
                 bundleDir: URL(fileURLWithPath: bundlePath),
                 profile: overrideProfile,
                 naxMode: naxMode
             )
         } else {
-            let modelDir = URL(fileURLWithPath: argValue("--model-dir", in: args) ?? "models/h2o-lightning-4b-v2.0.3")
-            let weightsURL = URL(fileURLWithPath: argValue("--weights", in: args) ?? "exports/metal/h2o_lightning_4b_q4q8.h2ometal")
+            let modelDir = URL(fileURLWithPath: parsed.modelDirPath ?? "models/h2o-lightning-4b-v2.0.3")
+            let weightsURL = URL(fileURLWithPath: parsed.weightsPath ?? "exports/metal/h2o_lightning_4b_q4q8.h2ometal")
             decider = try H2OMetalDecider(
                 modelDir: modelDir,
                 weightsURL: weightsURL,
@@ -77,7 +283,8 @@ struct H2OLightningCLI {
         }
         let initMs = elapsedMs(since: tInit)
 
-        if cmd == "probe" {
+        switch parsed.command {
+        case "probe":
             let stateText = #"{"probe":"Müller — ü","lines":["first","second"],"note":"  padded\n"}"#
             let opts = [
                 H2OMetalDecider.OptionItem(name: "x", description: "the first"),
@@ -100,8 +307,8 @@ struct H2OLightningCLI {
                 "backend": "metal",
                 "gpu_profile": decider.profile.jsonDictionary,
                 "weights_recipe": decider.store.manifest.recipe,
-                "arena_scratch_mib": Double(decider.arena.allocatedBytes) / 1_048_576.0,
-                "vision_scratch_mib": Double(decider.visionEncoder.allocatedScratchBytes) / 1_048_576.0,
+                "arena_scratch_mib": Double(decider.arenaAllocatedBytes) / 1_048_576.0,
+                "vision_scratch_mib": Double(decider.visionScratchBytes) / 1_048_576.0,
                 "init_ms": initMs,
                 "mmap_ms": decider.store.loadSeconds * 1000.0,
                 "two_way_raw_t1": rTwo.rawProbsT1,
@@ -111,39 +318,65 @@ struct H2OLightningCLI {
                 "first_call_ms": rTwo.backboneMs,
                 "warm_ms": rTwoRepeat.backboneMs,
             ]
-            let data = try JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])
-            print(String(decoding: data, as: UTF8.self))
-            return
-        }
+            try emitJSON(out, to: parsed.outPath)
 
-        if cmd == "gate-g5" {
-            let manifestURL = URL(fileURLWithPath: argValue("--manifest", in: args) ?? "work/fixtures/manifest_ordered.json")
+        case "gate-g5":
+            let manifestURL = URL(fileURLWithPath: parsed.manifestPath ?? "work/fixtures/manifest_ordered.json")
             let fixturesDir = manifestURL.deletingLastPathComponent()
-            let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+            let rawObj = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL))
+            guard let manifest = rawObj as? [String: Any] else {
+                throw CLIError.invalidManifest("Root JSON in '\(manifestURL.path)' must be an object.")
+            }
 
             var results = [[String: Any]]()
             for split in ["dev", "heldout"] {
                 guard let items = manifest[split] as? [[String: Any]] else { continue }
-                for item in items {
-                    let id = item["id"] as! String
-                    let kind = item["kind"] as! String
+                for (itemIdx, item) in items.enumerated() {
+                    let ctx = "\(split)[\(itemIdx)]"
+                    guard let id = item["id"] as? String else {
+                        throw CLIError.invalidManifest("\(ctx) missing string 'id'.")
+                    }
+                    let itemCtx = "\(split)/\(id)"
+                    guard let kind = item["kind"] as? String else {
+                        throw CLIError.invalidManifest("\(itemCtx) missing string 'kind'.")
+                    }
                     if kind == "decide" {
-                        let q = item["question"] as! [String: Any]
-                        let qtype = H2OMetalDecider.QuestionType(rawValue: (q["type"] as? String) ?? "choice") ?? .choice
+                        guard let q = item["question"] as? [String: Any] else {
+                            throw CLIError.invalidManifest("\(itemCtx) missing object 'question'.")
+                        }
+                        let rawType = (q["type"] as? String) ?? "choice"
+                        guard let qtype = H2OMetalDecider.QuestionType(rawValue: rawType) else {
+                            throw CLIError.invalidManifest("\(itemCtx) has unsupported question.type '\(rawType)'.")
+                        }
                         let instr = (q["instructions"] as? String) ?? ""
-                        let stateStr = (item["state_text"] as? String) ?? Self.renderStateJSON(item["state"]!)
+                        let stateStr: String
+                        if let st = item["state_text"] as? String {
+                            stateStr = st
+                        } else if let stObj = item["state"] {
+                            stateStr = try Self.renderStateJSON(stObj)
+                        } else {
+                            stateStr = ""
+                        }
                         let opts: [H2OMetalDecider.OptionItem]
-                        if let ordered = item["ordered_options"] as? [[String]] {
+                        if let orderedRaw = item["ordered_options"] {
+                            guard let ordered = orderedRaw as? [[String]], ordered.allSatisfy({ $0.count == 2 }) else {
+                                throw CLIError.invalidManifest("\(itemCtx) has malformed 'ordered_options' (expected [[name, desc]]).")
+                            }
                             opts = ordered.map { H2OMetalDecider.OptionItem(name: $0[0], description: $0[1]) }
                         } else {
-                            opts = Self.parseOptionsMetal(question: q, type: qtype)
+                            opts = try Self.parseOptionsMetal(question: q, type: qtype, context: itemCtx)
                         }
                         var imgs = [H2OMetalDecider.ImageInput]()
-                        if let rawImgs = item["images"] as? [[String: Any]] {
-                            for entry in rawImgs {
-                                let rel = entry["path"] as! String
-                                let b = (entry["bucket"] as? String).flatMap { VisionBucket.byName($0) }
-                                imgs.append(try H2OMetalDecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: b))
+                        if let rawImgsAny = item["images"] {
+                            guard let rawImgs = rawImgsAny as? [[String: Any]] else {
+                                throw CLIError.invalidManifest("\(itemCtx) field 'images' must be an array of objects.")
+                            }
+                            for (imgIdx, entry) in rawImgs.enumerated() {
+                                guard let rel = entry["path"] as? String else {
+                                    throw CLIError.invalidManifest("\(itemCtx) images[\(imgIdx)] missing string 'path'.")
+                                }
+                                let bucket = try Self.parseBucket(entry["bucket"], context: "\(itemCtx) images[\(imgIdx)]")
+                                imgs.append(try H2OMetalDecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: bucket))
                             }
                         }
                         let applyIDK = (item["apply_idk"] as? Bool) ?? false
@@ -151,7 +384,7 @@ struct H2OLightningCLI {
                             type: qtype, stateText: stateStr, instructions: instr,
                             options: opts, images: imgs, bidirectional: true,
                             useCalibrator: true, applyIDK: applyIDK, applyFloor: true, trim: true,
-                            preferHighRes: highRes
+                            preferHighRes: parsed.highRes
                         )
                         var rec: [String: Any] = [
                             "id": id, "split": split, "kind": "decide",
@@ -165,13 +398,19 @@ struct H2OLightningCLI {
                         if let conf = res.confidence { rec["confidence"] = conf }
                         results.append(rec)
                     } else if kind == "box" {
-                        let rawImgs = item["images"] as! [[String: Any]]
-                        let rel = rawImgs[0]["path"] as! String
-                        let b = (rawImgs[0]["bucket"] as? String).flatMap { VisionBucket.byName($0) }
-                        let img = try H2OMetalDecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: b)
-                        let instr = item["instructions"] as! String
+                        guard let rawImgs = item["images"] as? [[String: Any]], let firstImg = rawImgs.first else {
+                            throw CLIError.invalidManifest("\(itemCtx) box item missing non-empty 'images' array.")
+                        }
+                        guard let rel = firstImg["path"] as? String else {
+                            throw CLIError.invalidManifest("\(itemCtx) images[0] missing string 'path'.")
+                        }
+                        let bucket = try Self.parseBucket(firstImg["bucket"], context: "\(itemCtx) images[0]")
+                        let img = try H2OMetalDecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: bucket)
+                        guard let instr = item["instructions"] as? String else {
+                            throw CLIError.invalidManifest("\(itemCtx) box item missing string 'instructions'.")
+                        }
                         let tB = ContinuousClock.now
-                        let box = try decider.localizeBox(instructions: instr, image: img, preferHighRes: highRes)
+                        let box = try decider.localizeBox(instructions: instr, image: img, preferHighRes: parsed.highRes)
                         let boxMs = elapsedMs(since: tB)
                         results.append([
                             "id": id, "split": split, "kind": "box",
@@ -182,6 +421,8 @@ struct H2OLightningCLI {
                             "raw_text": box.rawText,
                             "total_ms": boxMs,
                         ])
+                    } else {
+                        throw CLIError.invalidManifest("\(itemCtx) has unsupported kind '\(kind)' (expected 'decide' or 'box').")
                     }
                 }
             }
@@ -201,8 +442,8 @@ struct H2OLightningCLI {
                 "backend": "metal",
                 "gpu_profile": decider.profile.jsonDictionary,
                 "weights_recipe": decider.store.manifest.recipe,
-                "arena_scratch_mib": Double(decider.arena.allocatedBytes) / 1_048_576.0,
-                "vision_scratch_mib": Double(decider.visionEncoder.allocatedScratchBytes) / 1_048_576.0,
+                "arena_scratch_mib": Double(decider.arenaAllocatedBytes) / 1_048_576.0,
+                "vision_scratch_mib": Double(decider.visionScratchBytes) / 1_048_576.0,
                 "init_ms": initMs,
                 "mmap_ms": decider.store.loadSeconds * 1000.0,
                 "probe_two_way_raw_t1": pTwo.rawProbsT1,
@@ -211,17 +452,12 @@ struct H2OLightningCLI {
                 "repeat_bit_equal": pTwo.rawProbsT1 == pTwo2.rawProbsT1,
                 "items": results,
             ]
-            let outData = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
-            if let outPath = argValue("--out", in: args) {
-                try outData.write(to: URL(fileURLWithPath: outPath))
-                print("Wrote Metal Gate output to \(outPath) (\(results.count) items, init=\(String(format: "%.1f", initMs)) ms)")
-            } else {
-                print(String(decoding: outData, as: UTF8.self))
+            let msg = parsed.outPath.map {
+                "Wrote Metal Gate output to \($0) (\(results.count) items, init=\(String(format: "%.1f", initMs)) ms)"
             }
-            return
-        }
+            try emitJSON(payload, to: parsed.outPath, summary: msg)
 
-        if cmd == "bench" {
+        case "bench":
             let stateText = "Checkout returns HTTP 500 for every customer since 09:12 UTC after deploy #4821."
             let opts = [
                 H2OMetalDecider.OptionItem(name: "payments", description: "Payments & checkout service"),
@@ -231,6 +467,7 @@ struct H2OLightningCLI {
             // Warmup + 10 timed text calls
             let cold = try decider.decide(type: .choice, stateText: stateText, instructions: "Which team owns this incident?", options: opts)
             var textMs = [Double]()
+            textMs.reserveCapacity(10)
             for _ in 0..<10 {
                 let r = try decider.decide(type: .choice, stateText: stateText, instructions: "Which team owns this incident?", options: opts)
                 textMs.append(r.backboneMs)
@@ -238,7 +475,7 @@ struct H2OLightningCLI {
             textMs.sort()
 
             // Image benchmarks (s448, l960x544, l1280x736) + PrefixSession multi-question + Box
-            let imgPath = argValue("--image", in: args) ?? "work/fixtures/images/dev_checkout_ui.png"
+            let imgPath = parsed.imagePath ?? "work/fixtures/images/dev_checkout_ui.png"
             let imgBase = try H2OMetalDecider.ImageInput(url: URL(fileURLWithPath: imgPath))
             var imgBench = [String: Any]()
             for b in [VisionBucket.s448, .l960x544, .l1280x736] {
@@ -258,6 +495,7 @@ struct H2OLightningCLI {
             let enc960 = try decider.encodeImage(im960)
             let session = try decider.makePrefixSession(stateText: stateText, encodedImages: [enc960])
             var prefixMs = [Double]()
+            prefixMs.reserveCapacity(5)
             for _ in 0..<5 {
                 let r = try decider.decideWithPrefix(session: session, type: .choice, instructions: "Which team owns this incident?", options: opts)
                 prefixMs.append(r.backboneMs)
@@ -276,7 +514,7 @@ struct H2OLightningCLI {
             }
             let tBatch = ContinuousClock.now
             _ = try await decider.decideBatch(batchReqs)
-            let batchWallS = elapsedMs(since: tBatch) / 1000.0
+            let batchWallS = max(1e-9, elapsedMs(since: tBatch) / 1000.0)
 
             let pQuestions = (0..<8).map { _ in
                 H2OMetalDecider.PrefixQuestion(type: .choice, instructions: "Which team owns this incident?", options: opts)
@@ -284,20 +522,20 @@ struct H2OLightningCLI {
             _ = try decider.decideWithPrefixBatch(session: session, questions: pQuestions)
             let tPBatch = ContinuousClock.now
             _ = try decider.decideWithPrefixBatch(session: session, questions: pQuestions)
-            let pBatchWallS = elapsedMs(since: tPBatch) / 1000.0
+            let pBatchWallS = max(1e-9, elapsedMs(since: tPBatch) / 1000.0)
 
             let summary: [String: Any] = [
                 "backend": "metal",
                 "gpu_profile": decider.profile.jsonDictionary,
                 "weights_recipe": decider.store.manifest.recipe,
-                "arena_scratch_mib": Double(decider.arena.allocatedBytes) / 1_048_576.0,
-                "vision_scratch_mib": Double(decider.visionEncoder.allocatedScratchBytes) / 1_048_576.0,
+                "arena_scratch_mib": Double(decider.arenaAllocatedBytes) / 1_048_576.0,
+                "vision_scratch_mib": Double(decider.visionScratchBytes) / 1_048_576.0,
                 "init_ms": initMs,
                 "mmap_ms": decider.store.loadSeconds * 1000.0,
                 "text_seq_len": cold.seqLen,
                 "text_cold_first_ms": cold.backboneMs,
                 "text_warm_p50_ms": textMs[textMs.count / 2],
-                "text_warm_min_ms": textMs.first!,
+                "text_warm_min_ms": textMs.first ?? cold.backboneMs,
                 "text_batch_20_decisions_per_sec": 20.0 / batchWallS,
                 "text_batch_20_ms_per_decision": (batchWallS * 1000.0) / 20.0,
                 "images": imgBench,
@@ -308,30 +546,36 @@ struct H2OLightningCLI {
                 "box_960x544_warm_wall_ms": boxWallMs,
                 "box_raw_text": box.rawText,
             ]
-            let data = try JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys])
-            print(String(decoding: data, as: UTF8.self))
+            try emitJSON(summary, to: parsed.outPath)
+
+        default:
+            throw CLIError.invalidArguments("Unknown command '\(parsed.command)'.")
         }
     }
 
     // MARK: - Core AI Reference Backend
 
+    #if canImport(CoreAI)
     @available(macOS 27.0, *)
-    static func runCoreAI(cmd: String, args: [String]) async throws {
-        let highRes = args.contains("--high-res")
+    static func runCoreAI(parsed: ParsedArgs) async throws {
         let decider: H2ODecider
-        if let bundlePath = argValue("--bundle", in: args) {
+        if let bundlePath = parsed.bundlePath {
             decider = try await H2ODecider(bundleDir: URL(fileURLWithPath: bundlePath))
         } else {
-            let modelDir = URL(fileURLWithPath: argValue("--model-dir", in: args) ?? "models/h2o-lightning-4b-v2.0.3")
-            let backboneURL = URL(fileURLWithPath: argValue("--backbone", in: args)!)
-            let metadataURL = URL(fileURLWithPath: argValue("--metadata", in: args)!)
-            let visionURL = argValue("--vision", in: args).map { URL(fileURLWithPath: $0) }
+            guard let bbPath = parsed.backbonePath, let mdPath = parsed.metadataPath else {
+                throw CLIError.invalidArguments("--backend coreai without --bundle requires both --backbone and --metadata.")
+            }
+            let modelDir = URL(fileURLWithPath: parsed.modelDirPath ?? "models/h2o-lightning-4b-v2.0.3")
+            let backboneURL = URL(fileURLWithPath: bbPath)
+            let metadataURL = URL(fileURLWithPath: mdPath)
+            let visionURL = parsed.visionPath.map { URL(fileURLWithPath: $0) }
             decider = try await H2ODecider(
                 modelDir: modelDir, backboneURL: backboneURL, metadataURL: metadataURL, visionURL: visionURL
             )
         }
 
-        if cmd == "probe" {
+        switch parsed.command {
+        case "probe":
             let stateText = #"{"probe":"Müller — ü","lines":["first","second"],"note":"  padded\n"}"#
             let opts = [
                 H2ODecider.OptionItem(name: "x", description: "the first"),
@@ -356,39 +600,65 @@ struct H2OLightningCLI {
                 "backbone_ms": rTwo.backboneMs,
                 "repeat_ms": rTwoRepeat.backboneMs,
             ]
-            let data = try JSONSerialization.data(withJSONObject: out, options: [.prettyPrinted, .sortedKeys])
-            print(String(decoding: data, as: UTF8.self))
-            return
-        }
+            try emitJSON(out, to: parsed.outPath)
 
-        if cmd == "gate-g5" {
-            let manifestURL = URL(fileURLWithPath: argValue("--manifest", in: args) ?? "work/fixtures/manifest.json")
+        case "gate-g5":
+            let manifestURL = URL(fileURLWithPath: parsed.manifestPath ?? "work/fixtures/manifest.json")
             let fixturesDir = manifestURL.deletingLastPathComponent()
-            let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+            let rawObj = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL))
+            guard let manifest = rawObj as? [String: Any] else {
+                throw CLIError.invalidManifest("Root JSON in '\(manifestURL.path)' must be an object.")
+            }
 
             var results = [[String: Any]]()
             for split in ["dev", "heldout"] {
                 guard let items = manifest[split] as? [[String: Any]] else { continue }
-                for item in items {
-                    let id = item["id"] as! String
-                    let kind = item["kind"] as! String
+                for (itemIdx, item) in items.enumerated() {
+                    let ctx = "\(split)[\(itemIdx)]"
+                    guard let id = item["id"] as? String else {
+                        throw CLIError.invalidManifest("\(ctx) missing string 'id'.")
+                    }
+                    let itemCtx = "\(split)/\(id)"
+                    guard let kind = item["kind"] as? String else {
+                        throw CLIError.invalidManifest("\(itemCtx) missing string 'kind'.")
+                    }
                     if kind == "decide" {
-                        let q = item["question"] as! [String: Any]
-                        let qtype = H2ODecider.QuestionType(rawValue: (q["type"] as? String) ?? "choice") ?? .choice
+                        guard let q = item["question"] as? [String: Any] else {
+                            throw CLIError.invalidManifest("\(itemCtx) missing object 'question'.")
+                        }
+                        let rawType = (q["type"] as? String) ?? "choice"
+                        guard let qtype = H2ODecider.QuestionType(rawValue: rawType) else {
+                            throw CLIError.invalidManifest("\(itemCtx) has unsupported question.type '\(rawType)'.")
+                        }
                         let instr = (q["instructions"] as? String) ?? ""
-                        let stateStr = (item["state_text"] as? String) ?? Self.renderStateJSON(item["state"]!)
+                        let stateStr: String
+                        if let st = item["state_text"] as? String {
+                            stateStr = st
+                        } else if let stObj = item["state"] {
+                            stateStr = try Self.renderStateJSON(stObj)
+                        } else {
+                            stateStr = ""
+                        }
                         let opts: [H2ODecider.OptionItem]
-                        if let ordered = item["ordered_options"] as? [[String]] {
+                        if let orderedRaw = item["ordered_options"] {
+                            guard let ordered = orderedRaw as? [[String]], ordered.allSatisfy({ $0.count == 2 }) else {
+                                throw CLIError.invalidManifest("\(itemCtx) has malformed 'ordered_options'.")
+                            }
                             opts = ordered.map { H2ODecider.OptionItem(name: $0[0], description: $0[1]) }
                         } else {
-                            opts = Self.parseOptionsCoreAI(question: q, type: qtype)
+                            opts = try Self.parseOptionsCoreAI(question: q, type: qtype, context: itemCtx)
                         }
                         var imgs = [H2ODecider.ImageInput]()
-                        if let rawImgs = item["images"] as? [[String: Any]] {
-                            for entry in rawImgs {
-                                let rel = entry["path"] as! String
-                                let b = (entry["bucket"] as? String).flatMap { VisionBucket.byName($0) }
-                                imgs.append(try H2ODecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: b))
+                        if let rawImgsAny = item["images"] {
+                            guard let rawImgs = rawImgsAny as? [[String: Any]] else {
+                                throw CLIError.invalidManifest("\(itemCtx) field 'images' must be an array of objects.")
+                            }
+                            for (imgIdx, entry) in rawImgs.enumerated() {
+                                guard let rel = entry["path"] as? String else {
+                                    throw CLIError.invalidManifest("\(itemCtx) images[\(imgIdx)] missing string 'path'.")
+                                }
+                                let bucket = try Self.parseBucket(entry["bucket"], context: "\(itemCtx) images[\(imgIdx)]")
+                                imgs.append(try H2ODecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: bucket))
                             }
                         }
                         let applyIDK = (item["apply_idk"] as? Bool) ?? false
@@ -396,7 +666,7 @@ struct H2OLightningCLI {
                             type: qtype, stateText: stateStr, instructions: instr,
                             options: opts, images: imgs, bidirectional: true,
                             useCalibrator: true, applyIDK: applyIDK, applyFloor: true, trim: true,
-                            preferHighRes: highRes
+                            preferHighRes: parsed.highRes
                         )
                         var rec: [String: Any] = [
                             "id": id, "split": split, "kind": "decide",
@@ -410,12 +680,18 @@ struct H2OLightningCLI {
                         if let conf = res.confidence { rec["confidence"] = conf }
                         results.append(rec)
                     } else if kind == "box" {
-                        let rawImgs = item["images"] as! [[String: Any]]
-                        let rel = rawImgs[0]["path"] as! String
-                        let b = (rawImgs[0]["bucket"] as? String).flatMap { VisionBucket.byName($0) }
-                        let img = try H2ODecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: b)
-                        let instr = item["instructions"] as! String
-                        let box = try await decider.localizeBox(instructions: instr, image: img, preferHighRes: highRes)
+                        guard let rawImgs = item["images"] as? [[String: Any]], let firstImg = rawImgs.first else {
+                            throw CLIError.invalidManifest("\(itemCtx) box item missing non-empty 'images' array.")
+                        }
+                        guard let rel = firstImg["path"] as? String else {
+                            throw CLIError.invalidManifest("\(itemCtx) images[0] missing string 'path'.")
+                        }
+                        let bucket = try Self.parseBucket(firstImg["bucket"], context: "\(itemCtx) images[0]")
+                        let img = try H2ODecider.ImageInput(url: fixturesDir.appendingPathComponent(rel), bucket: bucket)
+                        guard let instr = item["instructions"] as? String else {
+                            throw CLIError.invalidManifest("\(itemCtx) box item missing string 'instructions'.")
+                        }
+                        let box = try await decider.localizeBox(instructions: instr, image: img, preferHighRes: parsed.highRes)
                         results.append([
                             "id": id, "split": split, "kind": "box",
                             "found": box.found,
@@ -424,6 +700,8 @@ struct H2OLightningCLI {
                             "present": box.present,
                             "raw_text": box.rawText,
                         ])
+                    } else {
+                        throw CLIError.invalidManifest("\(itemCtx) has unsupported kind '\(kind)'.")
                     }
                 }
             }
@@ -446,38 +724,91 @@ struct H2OLightningCLI {
                 "repeat_bit_equal": pTwo.rawProbsT1 == pTwo2.rawProbsT1,
                 "items": results,
             ]
-            let outData = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
-            if let outPath = argValue("--out", in: args) {
-                try outData.write(to: URL(fileURLWithPath: outPath))
-                print("Wrote Swift Gate G5 output to \(outPath) (\(results.count) items)")
-            } else {
-                print(String(decoding: outData, as: UTF8.self))
-            }
+            let msg = parsed.outPath.map { "Wrote Swift Gate G5 output to \($0) (\(results.count) items)" }
+            try emitJSON(payload, to: parsed.outPath, summary: msg)
+
+        default:
+            throw CLIError.invalidArguments("Unknown command '\(parsed.command)'.")
         }
     }
+
+    @available(macOS 27.0, *)
+    static func parseOptionsCoreAI(question: [String: Any], type: H2ODecider.QuestionType, context: String) throws -> [H2ODecider.OptionItem] {
+        let metalType = H2OMetalDecider.QuestionType(rawValue: type.rawValue) ?? .choice
+        return try parseOptionsMetal(question: question, type: metalType, context: context)
+            .map { H2ODecider.OptionItem(name: $0.name, description: $0.description) }
+    }
+    #endif
+
+    // MARK: - Helpers
 
     static func elapsedMs(since start: ContinuousClock.Instant) -> Double {
         let d = ContinuousClock.now - start
         return Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
     }
 
-    static func renderStateJSON(_ state: Any) -> String {
-        if let s = state as? String { return s }
-        let data = try! JSONSerialization.data(withJSONObject: state, options: [.withoutEscapingSlashes])
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    @available(macOS 27.0, *)
-    static func parseOptionsCoreAI(question: [String: Any], type: H2ODecider.QuestionType) -> [H2ODecider.OptionItem] {
-        parseOptionsMetal(question: question, type: H2OMetalDecider.QuestionType(rawValue: type.rawValue) ?? .choice)
-            .map { H2ODecider.OptionItem(name: $0.name, description: $0.description) }
-    }
-
-    static func parseOptionsMetal(question: [String: Any], type: H2OMetalDecider.QuestionType) -> [H2OMetalDecider.OptionItem] {
-        if type == .score, let list = question["criteria"] as? [Any] {
-            return list.enumerated().map { H2OMetalDecider.OptionItem(name: String($0.offset), description: "\($0.element)") }
+    static func parseBucket(_ raw: Any?, context: String) throws -> VisionBucket? {
+        guard let raw = raw, !(raw is NSNull) else { return nil }
+        guard let name = raw as? String else {
+            throw CLIError.invalidManifest("\(context) field 'bucket' must be a string.")
         }
-        if let dict = question["criteria"] as? [String: Any] {
+        guard let bucket = VisionBucket.byName(name) else {
+            throw CLIError.invalidManifest("\(context) has unknown vision bucket '\(name)'.")
+        }
+        return bucket
+    }
+
+    static func renderStateJSON(_ state: Any) throws -> String {
+        if let s = state as? String { return s }
+        if state is NSNull { return "null" }
+        if JSONSerialization.isValidJSONObject(state) {
+            let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys, .withoutEscapingSlashes])
+            return String(decoding: data, as: UTF8.self)
+        }
+        let wrapped = [state]
+        guard JSONSerialization.isValidJSONObject(wrapped) else {
+            throw CLIError.invalidManifest("State value is not JSON-serializable.")
+        }
+        let data = try JSONSerialization.data(withJSONObject: wrapped, options: [.withoutEscapingSlashes])
+        let s = String(decoding: data, as: UTF8.self)
+        return String(s.dropFirst().dropLast())
+    }
+
+    /// Fallback option parser when a manifest does not provide `ordered_options`.
+    /// Note: `Foundation.JSONSerialization` does not preserve JSON dictionary key insertion order,
+    /// so `.choice` falls back to deterministic sorted keys (while `gate_metal_all.py` passes `ordered_options`),
+    /// and `.noul` always enforces exact `["true", "false"]` ordering with `PromptContract.noulDefaults`.
+    static func parseOptionsMetal(question: [String: Any], type: H2OMetalDecider.QuestionType, context: String) throws -> [H2OMetalDecider.OptionItem] {
+        if type == .score {
+            if let list = question["criteria"] as? [Any], !list.isEmpty {
+                return list.enumerated().map { H2OMetalDecider.OptionItem(name: String($0.offset), description: "\($0.element)") }
+            }
+            throw CLIError.invalidManifest("\(context) score question missing non-empty list 'criteria'.")
+        }
+        if type == .noul {
+            var trueDesc = PromptContract.noulDefaults.0
+            var falseDesc = PromptContract.noulDefaults.1
+            if let dict = question["criteria"] as? [String: Any] {
+                for (k, v) in dict {
+                    let s: String?
+                    if let str = v as? String, !str.isEmpty { s = str }
+                    else if !(v is NSNull) { s = "\(v)" }
+                    else { s = nil }
+                    guard let desc = s else { continue }
+                    let lk = k.lowercased()
+                    if lk == "true" || PromptContract.noulPositiveNames.contains(lk) {
+                        trueDesc = desc
+                    } else {
+                        falseDesc = desc
+                    }
+                }
+            }
+            return [
+                H2OMetalDecider.OptionItem(name: "true", description: trueDesc),
+                H2OMetalDecider.OptionItem(name: "false", description: falseDesc),
+            ]
+        }
+        if let dict = question["criteria"] as? [String: Any], !dict.isEmpty {
             return dict.keys.sorted().map { k in
                 let v = dict[k]
                 let desc: String
@@ -487,9 +818,6 @@ struct H2OLightningCLI {
                 return H2OMetalDecider.OptionItem(name: k, description: desc)
             }
         }
-        return [
-            H2OMetalDecider.OptionItem(name: "true", description: PromptContract.noulDefaults.0),
-            H2OMetalDecider.OptionItem(name: "false", description: PromptContract.noulDefaults.1),
-        ]
+        throw CLIError.invalidManifest("\(context) choice question missing non-empty 'criteria' object.")
     }
 }

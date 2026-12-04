@@ -44,7 +44,7 @@ public struct MetalDeviceProfile: Sendable, Equatable {
     }
 
     /// Named simulation presets for deterministic cross-chip unit testing & CLI A/B benchmarking.
-    public enum Preset: String, Sendable {
+    public enum Preset: String, Sendable, CaseIterable {
         case m1Base = "m1-base"
         case m1Max = "m1-max"
         case m4Base = "m4-base"
@@ -77,10 +77,11 @@ public struct MetalDeviceProfile: Sendable, Equatable {
         workingSetGiB: Double,
         naxMode: NAXKernelMode = .auto
     ) {
+        let safeWorkingSetGiB = (workingSetGiB.isFinite && workingSetGiB > 0.0) ? workingSetGiB : 8.0
         self.deviceName = deviceName
         self.tier = tier
         self.scale = scale
-        self.workingSetGiB = workingSetGiB
+        self.workingSetGiB = safeWorkingSetGiB
         self.naxMode = naxMode
 
         let isNAX = (tier == .neuralAccelerator)
@@ -100,9 +101,9 @@ public struct MetalDeviceProfile: Sendable, Equatable {
         case .ultra: self.decodeSplitK = 8
         }
 
-        if workingSetGiB <= 8.5 {
+        if safeWorkingSetGiB <= 8.5 {
             self.defaultInitialMaxSeq = 512
-        } else if workingSetGiB <= 28.0 {
+        } else if safeWorkingSetGiB <= 28.0 {
             self.defaultInitialMaxSeq = 1024
         } else {
             self.defaultInitialMaxSeq = 2048
