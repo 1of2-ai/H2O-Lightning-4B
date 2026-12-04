@@ -53,7 +53,7 @@ kernel void fused_add_rmsnorm(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    if (p.S == 0u || p.H == 0u) return;
+    if (tid >= 256u || p.S == 0u || p.H == 0u) return;
     if (p.lastTokenOnly != 0u && tgid != 0u) return;
     const uint row = (p.lastTokenOnly != 0u) ? (p.S - 1u) : tgid;
     const uint outRow = (p.lastTokenOnly != 0u) ? 0u : tgid;
@@ -162,7 +162,7 @@ kernel void vit_layernorm_fp32_to_fp16(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    if (row >= p.N || p.dim == 0u) return;
+    if (tid >= 256u || row >= p.N || p.dim == 0u) return;
     const uint base = row * p.dim;
     threadgroup float smem_m[8];
     threadgroup float smem_v[8];
@@ -250,23 +250,23 @@ kernel void bicubic_horiz_pillow(
 
     const int32_t xmin = xmins[x];
     const int32_t cnt = counts[x];
-    const device int32_t* kptr = coeffs + x * p.ksize;
-    const uint rowOff = y * p.inSize * 3u;
+    const device int32_t* kptr = coeffs + ulong(x) * ulong(p.ksize);
+    const ulong rowOff = ulong(y) * ulong(p.inSize) * 3ul;
 
     int32_t acc0 = 1 << 21;
     int32_t acc1 = 1 << 21;
     int32_t acc2 = 1 << 21;
     for (int32_t j = 0; j < cnt; ++j) {
         int32_t c = kptr[j];
-        uint sOff = rowOff + (uint)(xmin + j) * 3u;
-        acc0 += (int32_t)src[sOff + 0u] * c;
-        acc1 += (int32_t)src[sOff + 1u] * c;
-        acc2 += (int32_t)src[sOff + 2u] * c;
+        ulong sOff = rowOff + ulong((uint)(xmin + j)) * 3ul;
+        acc0 += (int32_t)src[sOff + 0ul] * c;
+        acc1 += (int32_t)src[sOff + 1ul] * c;
+        acc2 += (int32_t)src[sOff + 2ul] * c;
     }
-    uint dOff = (y * p.outSize + x) * 3u;
-    dst[dOff + 0u] = pillow_clip8(acc0);
-    dst[dOff + 1u] = pillow_clip8(acc1);
-    dst[dOff + 2u] = pillow_clip8(acc2);
+    ulong dOff = (ulong(y) * ulong(p.outSize) + ulong(x)) * 3ul;
+    dst[dOff + 0ul] = pillow_clip8(acc0);
+    dst[dOff + 1ul] = pillow_clip8(acc1);
+    dst[dOff + 2ul] = pillow_clip8(acc2);
 }
 
 // Vertical pass + direct Qwen3.5 [-1, 1] normalize + merge-block-major patch pack [N, 1536] half!
@@ -282,21 +282,21 @@ kernel void bicubic_vert_pack_pillow(
 {
     const uint x = gid.x;
     const uint y = gid.y;
-    if (x >= p.otherDim || y >= p.outSize) return;
+    if (x >= p.otherDim || y >= p.outSize || (p.patchW & 1u) != 0u) return;
 
     const int32_t ymin = xmins[y];
     const int32_t cnt = counts[y];
-    const device int32_t* kptr = coeffs + y * p.ksize;
+    const device int32_t* kptr = coeffs + ulong(y) * ulong(p.ksize);
 
     int32_t acc0 = 1 << 21;
     int32_t acc1 = 1 << 21;
     int32_t acc2 = 1 << 21;
     for (int32_t j = 0; j < cnt; ++j) {
         int32_t c = kptr[j];
-        uint sOff = ((uint)(ymin + j) * p.otherDim + x) * 3u;
-        acc0 += (int32_t)horiz[sOff + 0u] * c;
-        acc1 += (int32_t)horiz[sOff + 1u] * c;
-        acc2 += (int32_t)horiz[sOff + 2u] * c;
+        ulong sOff = (ulong((uint)(ymin + j)) * ulong(p.otherDim) + ulong(x)) * 3ul;
+        acc0 += (int32_t)horiz[sOff + 0ul] * c;
+        acc1 += (int32_t)horiz[sOff + 1ul] * c;
+        acc2 += (int32_t)horiz[sOff + 2ul] * c;
     }
 
     float r = (float(pillow_clip8(acc0)) * (1.0f / 255.0f) - 0.5f) * 2.0f;
@@ -311,16 +311,16 @@ kernel void bicubic_vert_pack_pillow(
     const uint py = y & 15u;          // y % 16
     const uint px = x & 15u;          // x % 16
     const uint gridW = p.patchW >> 1;
-    const uint patchIdx = ((gh * gridW + gw) * 4u) + (mh * 2u + mw);
-    const uint pBase = patchIdx * 1536u;
-    const uint pixOff = py * 16u + px;
+    const ulong patchIdx = (ulong(gh) * ulong(gridW) + ulong(gw)) * 4ul + ulong(mh * 2u + mw);
+    const ulong pBase = patchIdx * 1536ul;
+    const ulong pixOff = ulong(py * 16u + px);
 
     // Patch layout: [C=3, T=2, 16, 16] (temporal_patch_size=2 duplicates the frame)
     half hr = half(r), hg = half(g), hb = half(b);
-    patches[pBase + 0u   + pixOff] = hr;
-    patches[pBase + 256u + pixOff] = hr;
-    patches[pBase + 512u + pixOff] = hg;
-    patches[pBase + 768u + pixOff] = hg;
-    patches[pBase + 1024u + pixOff] = hb;
-    patches[pBase + 1280u + pixOff] = hb;
+    patches[pBase + 0ul    + pixOff] = hr;
+    patches[pBase + 256ul  + pixOff] = hr;
+    patches[pBase + 512ul  + pixOff] = hg;
+    patches[pBase + 768ul  + pixOff] = hg;
+    patches[pBase + 1024ul + pixOff] = hb;
+    patches[pBase + 1280ul + pixOff] = hb;
 }
