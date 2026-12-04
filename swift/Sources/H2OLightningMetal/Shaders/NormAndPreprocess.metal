@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include "H2OMetalShaderABI.h"
 
 using namespace metal;
 
@@ -7,10 +8,7 @@ using namespace metal;
 //    Grid: (2560/128 = 20, S, 1), threadgroup: (128, 1, 1)
 //    If imgMap[t] >= 0, copies imageEmbeds[imgMap[t] * 2560 + d] directly on GPU!
 // ============================================================================
-struct EmbedParams {
-    uint S;
-    uint H; // 2560
-};
+// EmbedParams is defined in H2OMetalShaderABI.h
 
 kernel void embed_int8_scatter(
     const device int32_t* input_ids [[buffer(0)]],
@@ -41,14 +39,7 @@ kernel void embed_int8_scatter(
 //    Note: `norm_w` has `1.0 + weight` pre-baked!
 //    Grid: (S, 1, 1) (or (1, 1, 1) when lastTokenOnly==1), threadgroup: (256, 1, 1)
 // ============================================================================
-struct RmsNormParams {
-    uint S;
-    uint H;            // 2560
-    uint addDelta;     // 1 = resid += delta before norm, 0 = read resid directly
-    int32_t tapIndex;  // -1 = no tap; 0..3 = copy residual[S-1] to aux_residuals[tapIndex]
-    uint lastTokenOnly;// 1 = normalize only row S-1 and write to normed_out[0]
-    float eps;         // 1e-6
-};
+// RmsNormParams is defined in H2OMetalShaderABI.h
 
 kernel void fused_add_rmsnorm(
     device half* resid [[buffer(0)]],          // [S, 2560] half (in/out)
@@ -131,10 +122,7 @@ kernel void fused_add_rmsnorm(
 // 3. ViT Bilinear Position Embedding Add (`patch_out += sum_4 bi_w * pos_raw[bi_idx]`)
 //    Grid: (1024/128 = 8, N, 1), threadgroup: (128, 1, 1)
 // ============================================================================
-struct VitPosParams {
-    uint N;
-    uint dim; // 1024
-};
+// VitPosParams is defined in H2OMetalShaderABI.h
 
 kernel void vit_add_bilinear_pos_embed(
     device float* x [[buffer(0)]],             // [N, 1024] float (in/out)
@@ -161,11 +149,7 @@ kernel void vit_add_bilinear_pos_embed(
 // 4. ViT Exact FP32 LayerNorm (dim = 1024, eps = 1e-6) -> outputs FP16 ready for MPP GEMM!
 //    Grid: (N, 1, 1), threadgroup: (256, 1, 1) (4 dims per thread)
 // ============================================================================
-struct VitLNParams {
-    uint N;
-    uint dim; // 1024
-    float eps;
-};
+// VitLNParams is defined in H2OMetalShaderABI.h
 
 kernel void vit_layernorm_fp32_to_fp16(
     const device float* x [[buffer(0)]],      // [N, 1024] float
@@ -244,14 +228,7 @@ kernel void vit_layernorm_fp32_to_fp16(
 //    Pass A (Horizontal): rgb [inH, inW, 3] uint8 -> horiz [inH, outW, 3] uint8
 //    Pass B (Vertical + Pack): horiz [inH, outW, 3] uint8 -> patches [N, 1536] half
 // ============================================================================
-struct BicubicPassParams {
-    uint inSize;
-    uint outSize;
-    uint otherDim; // inH for horiz pass, outW for vert pass
-    uint ksize;
-    uint patchW;   // outW / 16
-    uint patchH;   // outH / 16
-};
+// BicubicPassParams is defined in H2OMetalShaderABI.h
 
 inline uint8_t pillow_clip8(int32_t v) {
     int32_t shifted = v >> 22;

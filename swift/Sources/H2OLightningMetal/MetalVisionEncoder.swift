@@ -1,3 +1,4 @@
+internal import CH2OMetalShaderABI
 import Foundation
 import H2OLightningHost
 import Metal

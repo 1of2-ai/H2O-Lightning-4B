@@ -1,19 +1,11 @@
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "H2OMetalShaderABI.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-struct AttnParams {
-    uint S;               // query length
-    uint kvLen;           // total KV length (== S for decide, == cacheOffset + S for Box/Prefix)
-    uint kvStride;        // stride per KV head in tokens (== S for scratch, == boxCtx for cache)
-    uint cacheOffset;     // 0 for decide, cursor for Box/Prefix
-    uint isBidirectional; // 1 = two-way (no mask), 0 = causal (k <= cacheOffset + q)
-    uint lastTokenOnly;   // 1 = Layer 31 decide (read query row S - 1 in flash_attn_decode_gqa)
-    float rmsEps;         // 1e-6
-    uint splitK;          // Split-K partitions for flash_attn_decode_splitk (1, 2, 4, or 8)
-};
+// AttnParams & VitAttnParams are defined in H2OMetalShaderABI.h
 
 // ============================================================================
 // 1. Fused Q/K RMSNorm (+1 pre-baked) + Partial Interleaved M-RoPE (rotary_dim=64)
@@ -619,11 +611,7 @@ kernel void flash_attn_decode_splitk_reduce(
 //    Input: qkv [N, 3072] half (packed [3, 16, 64] per token — 2x less DRAM traffic!)
 //    Grid: (16, N, 1), threadgroup: (64, 1, 1)
 // ============================================================================
-struct VitAttnParams {
-    uint N;
-    uint numHeads; // 16
-    uint headDim;  // 64
-};
+// VitAttnParams is defined in H2OMetalShaderABI.h
 
 kernel void vit_qkv_rope_split(
     const device half* qkv [[buffer(0)]],      // [N, 3072] half

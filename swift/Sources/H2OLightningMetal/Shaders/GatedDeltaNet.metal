@@ -1,6 +1,7 @@
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "H2OMetalShaderABI.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -13,12 +14,7 @@ inline float softplus_gdn(float x) {
     return x > 20.0f ? x : log(1.0f + exp(x));
 }
 
-struct GdnParams {
-    uint S;
-    uint useCache;     // 0 = fresh zero state (decide), 1 = read & update cache (Box / Prefix)
-    uint numChunks;    // ceil(S / 64)
-    uint convStride;   // 8192
-};
+// GdnParams is defined in H2OMetalShaderABI.h
 
 // ============================================================================
 // 1. Causal Depthwise Conv1D (k=4) + SiLU + Q/K L2 Norm (+ q scale 1/sqrt(128))

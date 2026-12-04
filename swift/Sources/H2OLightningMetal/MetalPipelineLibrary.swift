@@ -1,3 +1,4 @@
+internal import CH2OMetalShaderABI
 import Foundation
 import Metal
 
@@ -236,112 +237,60 @@ internal final class MetalPipelineLibrary: @unchecked Sendable {
     }
 }
 
-// Shared C-ABI shader parameter structs (byte-exact mirror of MSL structs)
-internal struct GemmParams: Sendable {
-    var M: UInt32
-    var N: UInt32
-    var K: UInt32
-    var epilogueMode: UInt32
-    init(M: UInt32, N: UInt32, K: UInt32, epilogueMode: UInt32) {
-        self.M = M; self.N = N; self.K = K; self.epilogueMode = epilogueMode
-    }
-}
-
-internal struct QmmParams: Sendable {
-    var M: UInt32
-    var N: UInt32
-    var K: UInt32
-    var addResidual: UInt32
-    init(M: UInt32, N: UInt32, K: UInt32, addResidual: UInt32 = 0) {
-        self.M = M; self.N = N; self.K = K; self.addResidual = addResidual
-    }
-}
-
-internal struct GdnParams: Sendable {
-    var S: UInt32
-    var useCache: UInt32
-    var numChunks: UInt32
-    var convStride: UInt32
+// Convenience initializers for the single-source-of-truth C/MSL ABI parameter structs in `CH2OMetalShaderABI`.
+// Strictly narrower arities than the synthesized C memberwise initializers so there is zero overload ambiguity.
+extension GdnParams {
     init(S: UInt32, useCache: UInt32 = 0, convStride: UInt32 = 8192) {
-        self.S = S
-        self.useCache = useCache
-        self.numChunks = (S + 63) / 64
-        self.convStride = convStride
+        self.init(S: S, useCache: useCache, numChunks: (S + 63) / 64, convStride: convStride)
     }
 }
 
-internal struct AttnParams: Sendable {
-    var S: UInt32
-    var kvLen: UInt32
-    var kvStride: UInt32
-    var cacheOffset: UInt32
-    var isBidirectional: UInt32
-    var lastTokenOnly: UInt32
-    var rmsEps: Float
-    var splitK: UInt32
-    init(S: UInt32, kvLen: UInt32, kvStride: UInt32, cacheOffset: UInt32 = 0, isBidirectional: UInt32 = 1, lastTokenOnly: UInt32 = 0, rmsEps: Float = 1e-6, splitK: UInt32 = 1) {
-        self.S = S; self.kvLen = kvLen; self.kvStride = kvStride; self.cacheOffset = cacheOffset
-        self.isBidirectional = isBidirectional; self.lastTokenOnly = lastTokenOnly; self.rmsEps = rmsEps
-        self.splitK = splitK
+extension AttnParams {
+    init(
+        S: UInt32,
+        kvLen: UInt32,
+        kvStride: UInt32,
+        cacheOffset: UInt32 = 0,
+        isBidirectional: UInt32 = 1,
+        lastTokenOnly: UInt32 = 0,
+        rmsEps: Float = 1e-6
+    ) {
+        self.init(
+            S: S,
+            kvLen: kvLen,
+            kvStride: kvStride,
+            cacheOffset: cacheOffset,
+            isBidirectional: isBidirectional,
+            lastTokenOnly: lastTokenOnly,
+            rmsEps: rmsEps,
+            splitK: 1
+        )
+    }
+
+    init(
+        S: UInt32,
+        kvLen: UInt32,
+        kvStride: UInt32,
+        cacheOffset: UInt32 = 0,
+        isBidirectional: UInt32 = 1,
+        lastTokenOnly: UInt32 = 0,
+        splitK: UInt32
+    ) {
+        self.init(
+            S: S,
+            kvLen: kvLen,
+            kvStride: kvStride,
+            cacheOffset: cacheOffset,
+            isBidirectional: isBidirectional,
+            lastTokenOnly: lastTokenOnly,
+            rmsEps: 1e-6,
+            splitK: splitK
+        )
     }
 }
 
-internal struct VitAttnParams: Sendable {
-    var N: UInt32
-    var numHeads: UInt32
-    var headDim: UInt32
-    init(N: UInt32, numHeads: UInt32 = 16, headDim: UInt32 = 64) {
-        self.N = N; self.numHeads = numHeads; self.headDim = headDim
-    }
-}
-
-internal struct EmbedParams: Sendable {
-    var S: UInt32
-    var H: UInt32
-    init(S: UInt32, H: UInt32 = 2560) {
-        self.S = S; self.H = H
-    }
-}
-
-internal struct RmsNormParams: Sendable {
-    var S: UInt32
-    var H: UInt32
-    var addDelta: UInt32
-    var tapIndex: Int32
-    var lastTokenOnly: UInt32
-    var eps: Float
-    init(S: UInt32, H: UInt32 = 2560, addDelta: UInt32 = 0, tapIndex: Int32 = -1, lastTokenOnly: UInt32 = 0, eps: Float = 1e-6) {
-        self.S = S; self.H = H; self.addDelta = addDelta
-        self.tapIndex = tapIndex; self.lastTokenOnly = lastTokenOnly; self.eps = eps
-    }
-}
-
-internal struct VitPosParams: Sendable {
-    var N: UInt32
-    var dim: UInt32
-    init(N: UInt32, dim: UInt32 = 1024) {
-        self.N = N; self.dim = dim
-    }
-}
-
-internal struct VitLNParams: Sendable {
-    var N: UInt32
-    var dim: UInt32
-    var eps: Float
-    init(N: UInt32, dim: UInt32 = 1024, eps: Float = 1e-6) {
-        self.N = N; self.dim = dim; self.eps = eps
-    }
-}
-
-internal struct BicubicPassParams: Sendable {
-    var inSize: UInt32
-    var outSize: UInt32
-    var otherDim: UInt32
-    var ksize: UInt32
-    var patchW: UInt32
-    var patchH: UInt32
-    init(inSize: UInt32, outSize: UInt32, otherDim: UInt32, ksize: UInt32, patchW: UInt32, patchH: UInt32) {
-        self.inSize = inSize; self.outSize = outSize; self.otherDim = otherDim
-        self.ksize = ksize; self.patchW = patchW; self.patchH = patchH
+extension VitAttnParams {
+    init(N: UInt32) {
+        self.init(N: N, numHeads: 16, headDim: 64)
     }
 }

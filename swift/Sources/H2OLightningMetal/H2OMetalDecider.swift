@@ -1,3 +1,4 @@
+internal import CH2OMetalShaderABI
 import CoreGraphics
 import Foundation
 @_exported import H2OLightningHost

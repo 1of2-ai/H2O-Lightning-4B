@@ -1,4 +1,5 @@
 import Accelerate
+import CH2OMetalShaderABI
 import Foundation
 import H2OLightningHost
 @testable import H2OLightningMetal

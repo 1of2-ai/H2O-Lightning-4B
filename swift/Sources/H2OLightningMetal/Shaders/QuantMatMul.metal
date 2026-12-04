@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "H2OMetalShaderABI.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -27,19 +28,8 @@ inline float silu_f(float x) {
     return x / (1.0f + exp(-x));
 }
 
-struct GemmParams {
-    uint M;
-    uint N;
-    uint K;
-    uint epilogueMode; // 0=fp32+bias, 1=fp16+bias+gelu_tanh, 2=resid+fp32+bias, 3=fp16+bias+gelu_exact, 4=fp16+bias, 5=fp32_nobias, 6=fp16_nobias
-};
-
-struct QmmParams {
-    uint M;
-    uint N;
-    uint K;
-    uint addResidual;
-};
+// GemmParams & QmmParams are defined in H2OMetalShaderABI.h
+// GemmParams.epilogueMode: 0=fp32+bias, 1=fp16+bias+gelu_tanh, 2=resid+fp32+bias, 3=fp16+bias+gelu_exact, 4=fp16+bias, 5=fp32_nobias, 6=fp16_nobias
 
 // ============================================================================
 // 1. Dense FP16 -> FP32 MPP MatMul (`BM in {64, 128}, BN=64`, dynamic K -> MPP internal K-tiling!)

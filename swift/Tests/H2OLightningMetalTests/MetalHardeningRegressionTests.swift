@@ -1,3 +1,4 @@
+import CH2OMetalShaderABI
 import CoreGraphics
 import CryptoKit
 import Foundation

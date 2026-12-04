@@ -31,8 +31,12 @@ let package = Package(
             path: "Sources/H2OLightningHost"
         ),
         .target(
+            name: "CH2OMetalShaderABI",
+            path: "Sources/CH2OMetalShaderABI"
+        ),
+        .target(
             name: "H2OLightningMetal",
-            dependencies: ["H2OLightningHost"],
+            dependencies: ["H2OLightningHost", "CH2OMetalShaderABI"],
             path: "Sources/H2OLightningMetal",
             exclude: ["Shaders", "Resources/H2OLightningShaders.sha256"],
             resources: [
@@ -59,7 +63,7 @@ let package = Package(
         ),
         .testTarget(
             name: "H2OLightningMetalTests",
-            dependencies: ["H2OLightningMetal", "H2OLightningHost"],
+            dependencies: ["H2OLightningMetal", "H2OLightningHost", "CH2OMetalShaderABI"],
             path: "Tests/H2OLightningMetalTests"
         ),
     ]
