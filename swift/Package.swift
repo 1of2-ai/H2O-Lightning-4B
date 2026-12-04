@@ -3,7 +3,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "H2OLightningCoreAI",
+    name: "H2OLightning",
     platforms: [
         .macOS("26.2"),
     ],
