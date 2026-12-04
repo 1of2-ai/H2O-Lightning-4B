@@ -1221,12 +1221,12 @@ struct MetalKernelTests {
                 var maxDP = 0.0
                 for (a, b) in zip(base.rawProbsT1, res.rawProbsT1) { maxDP = max(maxDP, abs(a - b)) }
                 let padName = name.padding(toLength: 14, withPad: " ", startingAt: 0)
-                print("[XC7] Profile \(padName) (S=\(res.seqLen)): choice=\(res.choice ?? "nil") maxDP=\(String(format: "%.2e", maxDP)) arena=\(String(format: "%.1f", Double(decider.arena.allocatedBytes) / 1_048_576.0)) MiB")
+                print("[XC7] Profile \(padName) (S=\(res.seqLen)): choice=\(res.choice ?? "nil") maxDP=\(String(format: "%.2e", maxDP)) arena=\(String(format: "%.1f", Double(decider.arenaAllocatedBytes) / 1_048_576.0)) MiB")
                 #expect(maxDP < 5e-3, "Profile \(name) raw_dp drift=\(maxDP) vs m4-max baseline")
             } else {
                 baseline = res
                 let padName = name.padding(toLength: 14, withPad: " ", startingAt: 0)
-                print("[XC7] Profile \(padName) (S=\(res.seqLen)): choice=\(res.choice ?? "nil") [baseline] arena=\(String(format: "%.1f", Double(decider.arena.allocatedBytes) / 1_048_576.0)) MiB")
+                print("[XC7] Profile \(padName) (S=\(res.seqLen)): choice=\(res.choice ?? "nil") [baseline] arena=\(String(format: "%.1f", Double(decider.arenaAllocatedBytes) / 1_048_576.0)) MiB")
             }
         }
     }
