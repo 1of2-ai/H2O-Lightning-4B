@@ -34,7 +34,7 @@ let package = Package(
             name: "H2OLightningMetal",
             dependencies: ["H2OLightningHost"],
             path: "Sources/H2OLightningMetal",
-            exclude: ["Shaders"],
+            exclude: ["Shaders", "Resources/H2OLightningShaders.sha256"],
             resources: [
                 .copy("Resources/H2OLightningShaders.metallib")
             ],
