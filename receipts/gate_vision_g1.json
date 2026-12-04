@@ -1,5 +1,5 @@
 {
-  "asset": "/Users/mlockyer/Downloads/H2O-Lightning-4B/exports/vision/h2o_lightning_4b_vision_fp16w32.aimodel",
+  "asset": "assets/h2o_lightning_4b_vision_fp16w32.aimodel",
   "load_seconds": 4.81,
   "worst_image_cosine": 0.9999999772845448,
   "worst_row_cosine": 0.9999997214540821,

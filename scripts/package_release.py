@@ -230,7 +230,7 @@ def package_metal(
     if materialize:
         link_or_copy_file(weights_src, rel / weights_src.name)
     else:
-        (rel / weights_src.name).symlink_to(weights_src)
+        (rel / weights_src.name).symlink_to(os.path.relpath(weights_src, rel))
         symlink_extras.append((weights_src, weights_src.name))
     w_bytes = weights_src.stat().st_size
 
@@ -341,7 +341,7 @@ def package_coreai(
         if materialize:
             materialize_tree(src, assets_dir / name)
         else:
-            (assets_dir / name).symlink_to(src)
+            (assets_dir / name).symlink_to(os.path.relpath(src, assets_dir))
             for inner in sorted(src.rglob("*")):
                 if inner.is_file():
                     symlink_extras.append((inner, f"assets/{name}/{inner.relative_to(src).as_posix()}"))
