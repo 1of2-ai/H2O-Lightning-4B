@@ -9,14 +9,14 @@ import os
 ///   - ~130 MiB on 16–32 GB Macs (`initialMaxSeq = 1024`, text-only)
 /// while auto-growing cleanly up to `maxSeqCeiling`, shrinking back to `baselineMaxSeq` after outlier prompts,
 /// and lazily allocating persistent caches on first `makePrefixSession` or `localizeBox` call.
-public final class MetalScratchArena: @unchecked Sendable {
-    public enum ArenaError: Error, LocalizedError {
+internal final class MetalScratchArena: @unchecked Sendable {
+    internal enum ArenaError: Error, LocalizedError {
         case invalidCapacity(String)
         case allocationFailed(name: String, bytes: Int)
         case invalidCommandBuffer(String)
         case contextLengthExceeded(needed: Int, max: Int)
 
-        public var errorDescription: String? {
+        internal var errorDescription: String? {
             switch self {
             case .invalidCapacity(let msg):
                 return "Invalid MetalScratchArena capacity: \(msg)"
@@ -30,26 +30,26 @@ public final class MetalScratchArena: @unchecked Sendable {
         }
     }
 
-    public struct BufferSlice: @unchecked Sendable {
-        public let buffer: MTLBuffer
-        public let offset: Int
+    internal struct BufferSlice: @unchecked Sendable {
+        let buffer: MTLBuffer
+        let offset: Int
 
-        public init(buffer: MTLBuffer, offset: Int = 0) {
+        init(buffer: MTLBuffer, offset: Int = 0) {
             self.buffer = buffer
             self.offset = offset
         }
 
         @inline(__always)
-        public func shifted(by delta: Int) -> BufferSlice {
+        func shifted(by delta: Int) -> BufferSlice {
             BufferSlice(buffer: buffer, offset: offset + delta)
         }
     }
 
-    public struct StatefulCaches: @unchecked Sendable {
-        public let kCache: MTLBuffer
-        public let vCache: MTLBuffer
-        public let convStates: MTLBuffer
-        public let recStates: MTLBuffer
+    internal struct StatefulCaches: @unchecked Sendable {
+        let kCache: MTLBuffer
+        let vCache: MTLBuffer
+        let convStates: MTLBuffer
+        let recStates: MTLBuffer
     }
 
     private struct WorkspaceLayout {
@@ -124,14 +124,20 @@ public final class MetalScratchArena: @unchecked Sendable {
 
     // Lazily allocated persistent stateful caches for Box decode & PrefixSession (177.5 MiB only when needed!)
     private var _statefulCaches: StatefulCaches?
-    public var hasStatefulCaches: Bool { _statefulCaches != nil }
+    internal var hasStatefulCaches: Bool {
+        _metricsLock.withLock { $0.hasStatefulCaches }
+    }
 
-    public let kLayerStride: Int
-    public let convLayerStride: Int
-    public let recLayerStride: Int
+    internal let kLayerStride: Int
+    internal let convLayerStride: Int
+    internal let recLayerStride: Int
 
     private static let multiImgRetainCapBytes = 32 * 1024 * 1024
-    private let _allocatedBytesLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+    private struct Metrics: Sendable {
+        var allocatedBytes: Int = 0
+        var hasStatefulCaches: Bool = false
+    }
+    private let _metricsLock = OSAllocatedUnfairLock<Metrics>(initialState: Metrics())
 
     private static func checkedMul(_ a: Int, _ b: Int, label: String) throws -> Int {
         guard a >= 0, b >= 0 else {
@@ -262,7 +268,11 @@ public final class MetalScratchArena: @unchecked Sendable {
 
     private func refreshAllocatedBytes() {
         let total = computeAllocatedBytes()
-        _allocatedBytesLock.withLock { $0 = total }
+        let hasCaches = (_statefulCaches != nil)
+        _metricsLock.withLock {
+            $0.allocatedBytes = total
+            $0.hasStatefulCaches = hasCaches
+        }
     }
 
     public init(
@@ -448,7 +458,21 @@ public final class MetalScratchArena: @unchecked Sendable {
         }
     }
 
-    public func zeroCaches(commandBuffer cb: MTLCommandBuffer) throws {
+    /// Explicitly release transient scratch allocations (and optionally stateful KV/GDN caches) under caller's GPU gate.
+    internal func releaseTransientMemory(includeStatefulCaches: Bool) throws {
+        if maxSeq != baselineMaxSeq {
+            try reallocateSeqBuffers(to: baselineMaxSeq)
+        }
+        if multiImgConcat.length > 256 {
+            self.multiImgConcat = try Self.makeBuffer(device: device, length: 256, options: .storageModePrivate, name: "multiImgConcat")
+        }
+        if includeStatefulCaches {
+            self._statefulCaches = nil
+        }
+        refreshAllocatedBytes()
+    }
+
+    internal func zeroCaches(commandBuffer cb: MTLCommandBuffer) throws {
         guard cb.device === self.device else {
             throw ArenaError.invalidCommandBuffer("Command buffer device '\(cb.device.name)' does not match arena device '\(device.name)'")
         }
@@ -464,7 +488,12 @@ public final class MetalScratchArena: @unchecked Sendable {
     }
 
     /// Total GPU bytes currently allocated by this scratch arena (excluding weights). Thread-safe.
-    public var allocatedBytes: Int {
-        _allocatedBytesLock.withLock { $0 }
+    internal var allocatedBytes: Int {
+        _metricsLock.withLock { $0.allocatedBytes }
+    }
+
+    /// Atomic snapshot of allocated bytes and stateful-cache presence for `H2OMetalDecider.memoryUsage`.
+    internal var memoryMetrics: (allocatedBytes: Int, hasStatefulCaches: Bool) {
+        _metricsLock.withLock { ($0.allocatedBytes, $0.hasStatefulCaches) }
     }
 }

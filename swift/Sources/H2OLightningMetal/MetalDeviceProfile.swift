@@ -3,7 +3,20 @@ import Metal
 
 /// Runtime Apple Silicon GPU hardware profile driving cross-chip (M1–M6, Base–Ultra) kernel dispatch
 /// and memory budgeting for `H2OLightningMetal`.
-public struct MetalDeviceProfile: Sendable, Equatable {
+public struct MetalDeviceProfile: Sendable, Equatable, Codable {
+    private enum CodingKeys: String, CodingKey {
+        case deviceName = "device_name"
+        case tier = "gpu_tier"
+        case scale = "scale_class"
+        case workingSetGiB = "working_set_gib"
+        case useNAXKernels = "nax_enabled"
+        case naxMode = "nax_mode"
+        case useNativeQuantMPP = "native_quant_mpp"
+        case useLowRegFallback = "low_reg_fallback"
+        case qmvMaxM = "qmv_max_m"
+        case decodeSplitK = "decode_split_k"
+        case defaultInitialMaxSeq = "default_initial_max_seq"
+    }
     public enum ProfileError: Error, LocalizedError {
         case metal4Unsupported(String)
 
@@ -167,6 +180,37 @@ public struct MetalDeviceProfile: Sendable, Equatable {
         case .m6Base:
             return MetalDeviceProfile(deviceName: "Simulated Apple M6", tier: .neuralAccelerator, scale: .base, workingSetGiB: 16.0, naxMode: naxMode)
         }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let deviceName = try c.decode(String.self, forKey: .deviceName)
+        let tier = try c.decode(GPUTier.self, forKey: .tier)
+        let scale = try c.decode(ScaleClass.self, forKey: .scale)
+        let workingSetGiB = try c.decode(Double.self, forKey: .workingSetGiB)
+        let naxMode = try c.decodeIfPresent(NAXKernelMode.self, forKey: .naxMode) ?? .auto
+        self.init(
+            deviceName: deviceName,
+            tier: tier,
+            scale: scale,
+            workingSetGiB: workingSetGiB,
+            naxMode: naxMode
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(deviceName, forKey: .deviceName)
+        try c.encode(tier, forKey: .tier)
+        try c.encode(scale, forKey: .scale)
+        try c.encode((workingSetGiB * 10.0).rounded() / 10.0, forKey: .workingSetGiB)
+        try c.encode(useNAXKernels, forKey: .useNAXKernels)
+        try c.encode(naxMode, forKey: .naxMode)
+        try c.encode(useNativeQuantMPP, forKey: .useNativeQuantMPP)
+        try c.encode(useLowRegFallback, forKey: .useLowRegFallback)
+        try c.encode(qmvMaxM, forKey: .qmvMaxM)
+        try c.encode(decodeSplitK, forKey: .decodeSplitK)
+        try c.encode(defaultInitialMaxSeq, forKey: .defaultInitialMaxSeq)
     }
 
     public var jsonDictionary: [String: Any] {

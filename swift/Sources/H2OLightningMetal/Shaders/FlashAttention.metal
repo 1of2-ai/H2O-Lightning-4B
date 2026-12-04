@@ -1,19 +1,11 @@
 #include <metal_stdlib>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "H2OMetalShaderABI.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
 
-struct AttnParams {
-    uint S;               // query length
-    uint kvLen;           // total KV length (== S for decide, == cacheOffset + S for Box/Prefix)
-    uint kvStride;        // stride per KV head in tokens (== S for scratch, == boxCtx for cache)
-    uint cacheOffset;     // 0 for decide, cursor for Box/Prefix
-    uint isBidirectional; // 1 = two-way (no mask), 0 = causal (k <= cacheOffset + q)
-    uint lastTokenOnly;   // 1 = Layer 31 decide (read query row S - 1 in flash_attn_decode_gqa)
-    float rmsEps;         // 1e-6
-    uint splitK;          // Split-K partitions for flash_attn_decode_splitk (1, 2, 4, or 8)
-};
+// AttnParams & VitAttnParams are defined in H2OMetalShaderABI.h
 
 // ============================================================================
 // 1. Fused Q/K RMSNorm (+1 pre-baked) + Partial Interleaved M-RoPE (rotary_dim=64)
@@ -124,6 +116,60 @@ kernel void attn_qknorm_mrope_scatter(
 //    - Fuses `* sigmoid(gate)` in epilogue and writes token-major Out [S, 16, 256]!
 //    Grid: (ceil(S / 32), 16, 1), threadgroup: (128, 1, 1) (4 SIMD-groups)
 // ============================================================================
+// Shared online softmax + causal/padding mask tile helper for backbone FlashAttention-2 kernels.
+inline void fa2_softmax_tile(
+    threadgroup float* S_sh,
+    threadgroup half* P_sh,
+    threadgroup float* m_row,
+    threadgroup float* l_row,
+    threadgroup float* alpha_row,
+    uint q0,
+    uint kb,
+    uint tileLen,
+    bool isBi,
+    constant AttnParams& p,
+    uint simd_id,
+    uint lane)
+{
+    // 1/sqrt(256) * log2(e) = 0.0625 * 1.4426950408889634
+    constexpr float kScaleLog2 = 0.09016844005556021f;
+    half p0r[8], p1r[8];
+    #pragma clang loop unroll(full)
+    for (uint rr = 0; rr < 8u; ++rr) {
+        uint r = simd_id * 8u + rr;
+        uint q_abs = p.cacheOffset + q0 + r;
+        uint kv_lim = isBi ? p.kvLen : min(p.kvLen, q_abs + 1u);
+        uint c0 = lane, c1 = lane + 32u;
+        bool ok0 = (c0 < tileLen) && (kb + c0 < kv_lim);
+        bool ok1 = (c1 < tileLen) && (kb + c1 < kv_lim);
+        float v0 = ok0 ? (S_sh[r * 64u + c0] * kScaleLog2) : -1e30f;
+        float v1 = ok1 ? (S_sh[r * 64u + c1] * kScaleLog2) : -1e30f;
+        float mt = simd_max(max(v0, v1));
+        float mo = m_row[r];
+        float mn = max(mo, mt);
+        float a = (mo > -1e29f && mn > -1e29f) ? exp2(mo - mn) : 0.0f;
+        float e0 = (ok0 && mn > -1e29f) ? exp2(v0 - mn) : 0.0f;
+        float e1 = (ok1 && mn > -1e29f) ? exp2(v1 - mn) : 0.0f;
+        float lt = simd_sum(e0 + e1);
+        p0r[rr] = half(e0);
+        p1r[rr] = half(e1);
+        if (lane == 0u) {
+            m_row[r] = mn;
+            l_row[r] = l_row[r] * a + lt;
+            alpha_row[r] = a;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma clang loop unroll(full)
+    for (uint rr = 0; rr < 8u; ++rr) {
+        uint r = simd_id * 8u + rr;
+        P_sh[r * 64u + lane]       = p0r[rr];
+        P_sh[r * 64u + lane + 32u] = p1r[rr];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 kernel void flash_attn2_backbone(
     device half* Q [[buffer(0)]],      // [16, S, 256] head-major
     device half* Gate [[buffer(1)]],   // [16, S, 256] head-major
@@ -183,8 +229,6 @@ kernel void flash_attn2_backbone(
     }
 
     auto sQ = tQ.slice(0, (int)q0);
-    // 1/sqrt(256) * log2(e) = 0.0625 * 1.4426950408889634
-    constexpr float kScaleLog2 = 0.09016844005556021f;
 
     for (int kb = 0; kb < tg_max_kv; kb += 64) {
         const uint tileLen = (uint)min(64, tg_max_kv - kb);
@@ -194,41 +238,7 @@ kernel void flash_attn2_backbone(
         sT.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        half p0r[8], p1r[8];
-        #pragma clang loop unroll(full)
-        for (uint rr = 0; rr < 8u; ++rr) {
-            uint r = simd_id * 8u + rr;
-            uint q_abs = p.cacheOffset + q0 + r;
-            uint kv_lim = isBi ? p.kvLen : min(p.kvLen, q_abs + 1u);
-            uint c0 = lane, c1 = lane + 32u;
-            bool ok0 = (c0 < tileLen) && ((uint)kb + c0 < kv_lim);
-            bool ok1 = (c1 < tileLen) && ((uint)kb + c1 < kv_lim);
-            float v0 = ok0 ? (S_sh[r * 64u + c0] * kScaleLog2) : -1e30f;
-            float v1 = ok1 ? (S_sh[r * 64u + c1] * kScaleLog2) : -1e30f;
-            float mt = simd_max(max(v0, v1));
-            float mo = m_row[r];
-            float mn = max(mo, mt);
-            float a = (mo > -1e29f && mn > -1e29f) ? exp2(mo - mn) : 0.0f;
-            float e0 = (ok0 && mn > -1e29f) ? exp2(v0 - mn) : 0.0f;
-            float e1 = (ok1 && mn > -1e29f) ? exp2(v1 - mn) : 0.0f;
-            float lt = simd_sum(e0 + e1);
-            p0r[rr] = half(e0);
-            p1r[rr] = half(e1);
-            if (lane == 0u) {
-                m_row[r] = mn;
-                l_row[r] = l_row[r] * a + lt;
-                alpha_row[r] = a;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma clang loop unroll(full)
-        for (uint rr = 0; rr < 8u; ++rr) {
-            uint r = simd_id * 8u + rr;
-            P_sh[r * 64u + lane]       = p0r[rr];
-            P_sh[r * 64u + lane + 32u] = p1r[rr];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        fa2_softmax_tile(S_sh, P_sh, m_row, l_row, alpha_row, q0, (uint)kb, tileLen, isBi, p, simd_id, lane);
 
         if (kb > 0) {
             #pragma clang loop unroll(full)
@@ -333,7 +343,6 @@ kernel void flash_attn2_backbone_lowreg(
     }
 
     auto sQ = tQ.slice(0, (int)q0);
-    constexpr float kScaleLog2 = 0.09016844005556021f;
 
     for (int kb = 0; kb < tg_max_kv; kb += 64) {
         const uint tileLen = (uint)min(64, tg_max_kv - kb);
@@ -343,41 +352,7 @@ kernel void flash_attn2_backbone_lowreg(
         sT.store(tS);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        half p0r[8], p1r[8];
-        #pragma clang loop unroll(full)
-        for (uint rr = 0; rr < 8u; ++rr) {
-            uint r = simd_id * 8u + rr;
-            uint q_abs = p.cacheOffset + q0 + r;
-            uint kv_lim = isBi ? p.kvLen : min(p.kvLen, q_abs + 1u);
-            uint c0 = lane, c1 = lane + 32u;
-            bool ok0 = (c0 < tileLen) && ((uint)kb + c0 < kv_lim);
-            bool ok1 = (c1 < tileLen) && ((uint)kb + c1 < kv_lim);
-            float v0 = ok0 ? (S_sh[r * 64u + c0] * kScaleLog2) : -1e30f;
-            float v1 = ok1 ? (S_sh[r * 64u + c1] * kScaleLog2) : -1e30f;
-            float mt = simd_max(max(v0, v1));
-            float mo = m_row[r];
-            float mn = max(mo, mt);
-            float a = (mo > -1e29f && mn > -1e29f) ? exp2(mo - mn) : 0.0f;
-            float e0 = (ok0 && mn > -1e29f) ? exp2(v0 - mn) : 0.0f;
-            float e1 = (ok1 && mn > -1e29f) ? exp2(v1 - mn) : 0.0f;
-            float lt = simd_sum(e0 + e1);
-            p0r[rr] = half(e0);
-            p1r[rr] = half(e1);
-            if (lane == 0u) {
-                m_row[r] = mn;
-                l_row[r] = l_row[r] * a + lt;
-                alpha_row[r] = a;
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        #pragma clang loop unroll(full)
-        for (uint rr = 0; rr < 8u; ++rr) {
-            uint r = simd_id * 8u + rr;
-            P_sh[r * 64u + lane]       = p0r[rr];
-            P_sh[r * 64u + lane + 32u] = p1r[rr];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        fa2_softmax_tile(S_sh, P_sh, m_row, l_row, alpha_row, q0, (uint)kb, tileLen, isBi, p, simd_id, lane);
 
         if (kb > 0) {
             #pragma clang loop unroll(full)
@@ -430,7 +405,8 @@ kernel void flash_attn_decode_gqa(
 {
     if (qh >= 16u || p.S == 0u) return;
     const uint kvh = qh >> 2;
-    const uint qRow = (p.lastTokenOnly != 0) ? (p.S - 1u) : 0u;
+    const uint qRow = (p.lastTokenOnly != 0u) ? (p.S - 1u) : 0u;
+    const uint effectiveKvLen = (p.isBidirectional != 0u) ? p.kvLen : min(p.kvLen, p.cacheOffset + qRow + 1u);
     const uint qOff = (qh * p.S + qRow) * 256u;
     const device half4* qPtr = reinterpret_cast<const device half4*>(Q + qOff + lane * 8u);
     float4 q0 = float4(qPtr[0]) * 0.0625f;
@@ -443,7 +419,7 @@ kernel void flash_attn_decode_gqa(
     float m_i = -1e30f;
     float l_i = 0.0f;
 
-    for (uint pos = simd_id; pos < p.kvLen; pos += 4u) {
+    for (uint pos = simd_id; pos < effectiveKvLen; pos += 4u) {
         const device half4* kPtr = reinterpret_cast<const device half4*>(Kh + pos * 256u + lane * 8u);
         float s = simd_sum(dot(q0, float4(kPtr[0])) + dot(q1, float4(kPtr[1])));
         float m_new = max(m_i, s);
@@ -507,9 +483,11 @@ kernel void flash_attn_decode_splitk_part(
     const uint sp = tgid.y;
     if (qh >= 16u || p.splitK == 0u || sp >= p.splitK || p.S == 0u) return;
 
-    const uint chunk = (p.kvLen + p.splitK - 1u) / p.splitK;
+    const uint qRow = (p.lastTokenOnly != 0u) ? (p.S - 1u) : 0u;
+    const uint effectiveKvLen = (p.isBidirectional != 0u) ? p.kvLen : min(p.kvLen, p.cacheOffset + qRow + 1u);
+    const uint chunk = (effectiveKvLen + p.splitK - 1u) / p.splitK;
     const uint kvStart = sp * chunk;
-    const uint kvEnd = min(p.kvLen, kvStart + chunk);
+    const uint kvEnd = min(effectiveKvLen, kvStart + chunk);
 
     device float* dst = PartialOut + (qh * p.splitK + sp) * 260u;
     if (kvStart >= kvEnd) {
@@ -522,7 +500,6 @@ kernel void flash_attn_decode_splitk_part(
     }
 
     const uint kvh = qh >> 2;
-    const uint qRow = (p.lastTokenOnly != 0) ? (p.S - 1u) : 0u;
     const uint qOff = (qh * p.S + qRow) * 256u;
     const device half4* qPtr = reinterpret_cast<const device half4*>(Q + qOff + lane * 8u);
     float4 q0 = float4(qPtr[0]) * 0.0625f;
@@ -619,11 +596,7 @@ kernel void flash_attn_decode_splitk_reduce(
 //    Input: qkv [N, 3072] half (packed [3, 16, 64] per token — 2x less DRAM traffic!)
 //    Grid: (16, N, 1), threadgroup: (64, 1, 1)
 // ============================================================================
-struct VitAttnParams {
-    uint N;
-    uint numHeads; // 16
-    uint headDim;  // 64
-};
+// VitAttnParams is defined in H2OMetalShaderABI.h
 
 kernel void vit_qkv_rope_split(
     const device half* qkv [[buffer(0)]],      // [N, 3072] half

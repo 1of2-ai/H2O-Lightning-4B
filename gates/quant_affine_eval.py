@@ -38,86 +38,18 @@ from h2o_coreai.host import (
     render_instructions,
     render_state,
 )
+from h2o_coreai.quant_recipes import (
+    BOUNDARY_MLP_LAYERS,
+    COMPACT_TAP_DOWN_LAYERS,
+    RECIPES,
+    SENSITIVE_DOWN_LAYERS,
+    classify_linear_layer,
+    quantize_dequantize_int8_g32,
+    quantize_dequantize_uint4_g32,
+)
 from h2o_coreai.vision_model import Qwen35VisionEncoderFP16W32
 
 ROOT = Path(__file__).resolve().parents[1]
-
-SENSITIVE_DOWN_LAYERS = {0, 1, 2, 3, 6, 9, 12, 15, 18, 21, 24, 27, 28, 29, 30, 31}
-BOUNDARY_MLP_LAYERS = {0, 1, 30, 31}
-COMPACT_TAP_DOWN_LAYERS = {0, 10, 16, 21, 26, 31}
-
-
-def quantize_dequantize_int8_g32(w: torch.Tensor, group_size: int = 32) -> torch.Tensor:
-    """Exact mirror of `.h2ometal` symmetric per-group-32 int8 quantization."""
-    orig_shape = w.shape
-    wf = w.float().reshape(-1, group_size)
-    scale = (wf.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-7).to(torch.float16)
-    q = torch.round(wf / scale.float()).clamp(-127, 127).to(torch.int8)
-    dq = (q.to(torch.float16) * scale).reshape(orig_shape)
-    return dq
-
-
-def quantize_dequantize_uint4_g32(w: torch.Tensor, group_size: int = 32) -> torch.Tensor:
-    """Exact mirror of `.h2ometal` asymmetric per-group-32 uint4 quantization."""
-    orig_shape = w.shape
-    wf = w.float().reshape(-1, group_size)
-    w_min = wf.amin(dim=-1, keepdim=True).to(torch.float16)
-    w_max = wf.amax(dim=-1, keepdim=True).to(torch.float16)
-    scale = ((w_max.float() - w_min.float()) / 15.0).clamp(min=1e-7).to(torch.float16)
-    q = torch.round((wf - w_min.float()) / scale.float()).clamp(0, 15).to(torch.uint8)
-    dq = (q.to(torch.float16) * scale + w_min).reshape(orig_shape)
-    return dq
-
-
-def classify_linear_layer(name: str, recipe: str = "affine_q4_q8_g32") -> str:
-    """Return 'fp16', 'int8_g32', or 'uint4_g32' for the requested weight recipe."""
-    if name.endswith("readout_lm_head") or name.endswith("in_proj_a") or name.endswith("in_proj_b"):
-        return "fp16"
-    parts = name.split(".")
-    idx = int(parts[parts.index("layers") + 1]) if "layers" in parts else -1
-    proj = parts[-1]
-
-    if recipe == "affine_q4_q8_g32":
-        if ".linear_attn." in name or ".self_attn." in name:
-            return "int8_g32"
-        if ".mlp." in name:
-            if proj == "down_proj" and idx in SENSITIVE_DOWN_LAYERS:
-                return "int8_g32"
-            if proj in ("gate_proj", "up_proj") and idx in BOUNDARY_MLP_LAYERS:
-                return "int8_g32"
-            return "uint4_g32"
-        return "fp16"
-
-    if recipe == "affine_q4_compact_g32":
-        # Keep Full-Attn, GDN out_proj, boundary layers 0/31, and YFR tap-adjacent down_proj in int8_g32;
-        # pack GDN qkvz and all interior MLPs in uint4_g32 (~2.38 GiB active backbone).
-        if ".self_attn." in name:
-            return "int8_g32"
-        if ".linear_attn." in name:
-            return "int8_g32" if (proj == "out_proj" or idx == 0) else "uint4_g32"
-        if ".mlp." in name:
-            if idx in (0, 31):
-                return "int8_g32"
-            if proj == "down_proj" and idx in COMPACT_TAP_DOWN_LAYERS:
-                return "int8_g32"
-            return "uint4_g32"
-        return "fp16"
-
-    if recipe == "affine_q4_ultracompact_g32":
-        # Keep only Full-Attn + boundary layers 0/31 in int8_g32; all interior GDN + MLP in uint4_g32 (~2.28 GiB).
-        if ".self_attn." in name:
-            return "int8_g32"
-        if idx in (0, 31):
-            return "int8_g32"
-        return "uint4_g32"
-
-    if recipe == "affine_q4_all_g32":
-        # Maximum uint4_g32 density: keep only boundary layers 0 and 31 in int8_g32 (~2.17 GiB active backbone).
-        if idx in (0, 31):
-            return "int8_g32"
-        return "uint4_g32"
-
-    raise ValueError(f"Unknown recipe: {recipe}")
 
 
 def cosine_1d(a: np.ndarray, b: np.ndarray) -> float:
@@ -135,7 +67,7 @@ def main() -> None:
     ap.add_argument("--oracle-residuals", default="work/fixtures/oracle_bf16_residuals.npz")
     ap.add_argument(
         "--recipe",
-        choices=("affine_q4_q8_g32", "affine_q4_compact_g32", "affine_q4_ultracompact_g32", "affine_q4_all_g32"),
+        choices=RECIPES,
         default="affine_q4_q8_g32",
     )
     ap.add_argument("--device", default="mps")

@@ -1,4 +1,6 @@
+import CH2OMetalShaderABI
 import CoreGraphics
+import CryptoKit
 import Foundation
 import H2OLightningHost
 @testable import H2OLightningMetal
@@ -1022,5 +1024,194 @@ struct MetalHardeningRegressionTests {
             enc.endEncoding()
             try MetalTestHarness.commitAndCheck(cb, stage: "flash_attn_decode S=0/splitK=0")
         }
+    }
+
+    // MARK: - 9. .metallib Freshness & Manifest Guard (PlatformAndABI-L9-2)
+
+    @Test func metallibMatchesShaderSourcesAndManifest() throws {
+        let swiftRoot = MetalTestHarness.repoRoot.appendingPathComponent("swift")
+        let manifestURL = swiftRoot.appendingPathComponent("Sources/H2OLightningMetal/Resources/H2OLightningShaders.sha256")
+        let staleHint = "Stale H2OLightningShaders.metallib — run ./swift/build_metallib.sh --verify-archs"
+
+        guard FileManager.default.fileExists(atPath: manifestURL.path) else {
+            Issue.record("\(staleHint) (missing H2OLightningShaders.sha256)")
+            return
+        }
+
+        let lines = try String(contentsOf: manifestURL, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        var recorded = [String: String]()
+        for line in lines {
+            let parts = line.components(separatedBy: "  ")
+            #expect(parts.count == 2, "\(staleHint) (malformed manifest line: '\(line)')")
+            if parts.count == 2 {
+                recorded[parts[1]] = parts[0]
+            }
+        }
+
+        let shaderDir = swiftRoot.appendingPathComponent("Sources/H2OLightningMetal/Shaders")
+        let metalFiles = try FileManager.default.contentsOfDirectory(at: shaderDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "metal" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        var expectedPaths = metalFiles.map { "Sources/H2OLightningMetal/Shaders/\($0.lastPathComponent)" }
+
+        let abiHeader = swiftRoot.appendingPathComponent("Sources/CH2OMetalShaderABI/include/H2OMetalShaderABI.h")
+        if FileManager.default.fileExists(atPath: abiHeader.path) {
+            expectedPaths.append("Sources/CH2OMetalShaderABI/include/H2OMetalShaderABI.h")
+        }
+        expectedPaths.append("Sources/H2OLightningMetal/Resources/H2OLightningShaders.metallib")
+        expectedPaths.sort()
+
+        #expect(recorded.keys.sorted() == expectedPaths, "\(staleHint) (tracked file set mismatch)")
+
+        for rel in expectedPaths {
+            let fileURL = swiftRoot.appendingPathComponent(rel)
+            let data = try Data(contentsOf: fileURL)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            #expect(recorded[rel] == digest, "\(staleHint) (SHA-256 mismatch for \(rel))")
+        }
+    }
+
+    // MARK: - 10. SDK Safe Metallib Lookup & MetalDeviceProfile Codable (PlatformAndABI-L2-1)
+
+    @Test func sdkMetallibLookupAndProfileCodable() throws {
+        let missing = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nonexistent-\(UUID().uuidString).metallib")
+        #expect(MetalPipelineLibrary.locateMetallibURL(explicitURL: missing) == nil)
+
+        if let dev = MTLCreateSystemDefaultDevice() {
+            #expect(throws: MetalPipelineLibrary.PipelineError.self) {
+                _ = try MetalPipelineLibrary(device: dev, metallibURL: missing)
+            }
+            let found = MetalPipelineLibrary.locateMetallibURL()
+            #expect(found != nil)
+        }
+
+        // MetalDeviceProfile Codable round-trip matches snake_case jsonDictionary keys
+        let original = MetalDeviceProfile.preset(.m5Max, naxMode: .native)
+        let encoded = try JSONEncoder().encode(original)
+        let rawObj = try JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        #expect(rawObj?["device_name"] as? String == original.deviceName)
+        #expect(rawObj?["gpu_tier"] as? String == original.tier.rawValue)
+        #expect(rawObj?["scale_class"] as? String == original.scale.rawValue)
+        #expect(rawObj?["nax_enabled"] as? Bool == original.useNAXKernels)
+        #expect(rawObj?["native_quant_mpp"] as? Bool == original.useNativeQuantMPP)
+        #expect(rawObj?["decode_split_k"] as? Int == original.decodeSplitK)
+        let decoded = try JSONDecoder().decode(MetalDeviceProfile.self, from: encoded)
+        #expect(decoded == original)
+    }
+
+    // MARK: - 11. SDK Memory Release, BatchRequest Parity & Non-Blocking Async Entry Points
+
+    @Test func sdkReleaseTransientMemoryBatchParityAndAsyncAPI() async throws {
+        guard FileManager.default.fileExists(atPath: MetalTestHarness.weightsURL.path) else {
+            return
+        }
+        let decider = try H2OMetalDecider(
+            modelDir: MetalTestHarness.modelDir,
+            weightsURL: MetalTestHarness.weightsURL,
+            initialMaxSeq: 256,
+            boxCtx: 2048
+        )
+        #expect(decider.weightsRecipe == decider.store.manifest.recipe)
+        #expect(decider.weightsLoadSeconds >= 0.0)
+        #expect(decider.memoryUsage.weightsMappedBytes == decider.store.fileSize)
+        #expect(decider.memoryUsage.statefulCachesAllocated == false)
+
+        // Create a synthetic 64x64 image & test encodeImageAsync + decideAsync + makePrefixSessionAsync + decideWithPrefixAsync + BatchRequest parity
+        let img = H2OImageInput(rgb: [UInt8](repeating: 120, count: 64 * 64 * 3), width: 64, height: 64)
+        let encAsync = try await decider.encodeImageAsync(img)
+        #expect(decider.memoryUsage.visionScratchBytes > 0)
+
+        let opts = [
+            H2OOptionItem(name: "yes", description: "the statement holds"),
+            H2OOptionItem(name: "no", description: "it does not"),
+        ]
+        let syncDec = try decider.decide(
+            type: .noul, stateText: "The panel is uniform gray.", instructions: "The image has a solid fill.",
+            options: opts, encodedImages: [encAsync], useCalibrator: false, applyFloor: false, trim: false
+        )
+        let asyncDec = try await decider.decideAsync(
+            type: .noul, stateText: "The panel is uniform gray.", instructions: "The image has a solid fill.",
+            options: opts, encodedImages: [encAsync], useCalibrator: false, applyFloor: false, trim: false
+        )
+        #expect(abs((syncDec.noul ?? -1) - (asyncDec.noul ?? -2)) < 1e-6)
+        #expect(asyncDec.betaUsed == nil)
+
+        // BatchRequest feature parity: encodedImages + useCalibrator=false + applyFloor=false + trim=false
+        let batchRes = try await decider.decideBatch([
+            H2OMetalDecider.BatchRequest(
+                type: .noul, stateText: "The panel is uniform gray.", instructions: "The image has a solid fill.",
+                options: opts, encodedImages: [encAsync], useCalibrator: false, applyFloor: false, trim: false
+            ),
+            H2OMetalDecider.BatchRequest(
+                type: .choice, stateText: "Capital of France is Paris.", instructions: "Pick city.",
+                options: [
+                    H2OOptionItem(name: "paris", description: "Paris"),
+                    H2OOptionItem(name: "rome", description: "Rome"),
+                ],
+                useCalibrator: false, trim: false
+            ),
+        ])
+        #expect(batchRes.count == 2)
+        #expect(abs((batchRes[0].noul ?? -1) - (syncDec.noul ?? -2)) < 1e-6)
+        #expect(batchRes[0].betaUsed == nil)
+        #expect(batchRes[1].choice == "paris")
+        #expect(batchRes[1].betaUsed == nil)
+
+        // PrefixSession async + batch async allocates stateful caches
+        let session = try await decider.makePrefixSessionAsync(stateText: "Capital of Japan is Tokyo.")
+        #expect(decider.memoryUsage.statefulCachesAllocated == true)
+        let prefOne = try await decider.decideWithPrefixAsync(
+            session: session, type: .choice, instructions: "Pick capital.",
+            options: [
+                H2OOptionItem(name: "tokyo", description: "Tokyo"),
+                H2OOptionItem(name: "osaka", description: "Osaka"),
+            ]
+        )
+        #expect(prefOne.choice == "tokyo")
+        let prefBatch = try await decider.decideWithPrefixBatchAsync(
+            session: session,
+            questions: [
+                H2OMetalDecider.PrefixQuestion(
+                    type: .choice, instructions: "Pick capital.",
+                    options: [
+                        H2OOptionItem(name: "tokyo", description: "Tokyo"),
+                        H2OOptionItem(name: "osaka", description: "Osaka"),
+                    ]
+                )
+            ]
+        )
+        #expect(prefBatch.count == 1 && prefBatch[0].choice == "tokyo")
+
+        // localizeBoxAsync executes cleanly on pre-encoded image
+        let box = try await decider.localizeBoxAsync(instructions: "center patch", encodedImage: encAsync)
+        #expect(box.present >= 0.0 && box.present <= 1.0)
+
+        // releaseTransientMemory(includeStatefulCaches: false) frees vision scratch, keeps stateful caches
+        let beforeRelease = decider.memoryUsage
+        try decider.releaseTransientMemory(includeStatefulCaches: false)
+        let afterPartial = decider.memoryUsage
+        #expect(afterPartial.visionScratchBytes == 0)
+        #expect(afterPartial.statefulCachesAllocated == true)
+
+        // releaseTransientMemory(includeStatefulCaches: true) frees stateful caches too (> 50 MiB)
+        try decider.releaseTransientMemory(includeStatefulCaches: true)
+        let afterFull = decider.memoryUsage
+        #expect(afterFull.statefulCachesAllocated == false)
+        #expect(afterFull.arenaScratchBytes < beforeRelease.arenaScratchBytes - 50 * 1024 * 1024)
+
+        // Subsequent stateful call lazily recreates caches cleanly
+        let session2 = try await decider.makePrefixSessionAsync(stateText: "Capital of Italy is Rome.")
+        #expect(decider.memoryUsage.statefulCachesAllocated == true)
+        let pref2 = try await decider.decideWithPrefixAsync(
+            session: session2, type: .choice, instructions: "Pick capital.",
+            options: [
+                H2OOptionItem(name: "rome", description: "Rome"),
+                H2OOptionItem(name: "milan", description: "Milan"),
+            ]
+        )
+        #expect(pref2.choice == "rome")
     }
 }

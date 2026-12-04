@@ -17,65 +17,10 @@ import Foundation
 ///     (4096-token KV context), Platt confidence calibration, and two-way `present` probability.
 @available(macOS 27.0, *)
 public final class H2ODecider: @unchecked Sendable {
-    public enum QuestionType: String, Sendable, Codable {
-        case choice
-        case noul
-        case score
-    }
-
-    public struct OptionItem: Sendable {
-        public let name: String
-        public let description: String
-        public init(name: String, description: String) {
-            self.name = name
-            self.description = description
-        }
-    }
-
-    public struct ImageInput: Sendable {
-        public let rgb: [UInt8]
-        public let width: Int
-        public let height: Int
-        public let bucket: VisionBucket?
-
-        public init(rgb: [UInt8], width: Int, height: Int, bucket: VisionBucket? = nil) {
-            self.rgb = rgb
-            self.width = width
-            self.height = height
-            self.bucket = bucket
-        }
-
-        public init(url: URL, bucket: VisionBucket? = nil) throws {
-            let decoded = try ImagePreprocess.loadRGB(from: url)
-            self.rgb = decoded.rgb
-            self.width = decoded.width
-            self.height = decoded.height
-            self.bucket = bucket
-        }
-
-        public init(cgImage: CGImage, bucket: VisionBucket? = nil) throws {
-            let decoded = try ImagePreprocess.extractRGB(from: cgImage)
-            self.rgb = decoded.rgb
-            self.width = decoded.width
-            self.height = decoded.height
-            self.bucket = bucket
-        }
-    }
-
-    public struct DecideResult: Sendable, Codable {
-        public let type: String
-        public let choice: String?
-        public let probabilities: [String: Double]?
-        public let noul: Double?
-        public let score: Double?
-        public let confidence: Double?
-        public let rawProbsT1: [Double]
-        public let seqLen: Int
-        public let visionMs: Double
-        public let backboneMs: Double
-        public let betaUsed: Double?
-        public let idkAbstained: Bool?
-    }
+    public typealias QuestionType = H2OQuestionType
+    public typealias OptionItem = H2OOptionItem
+    public typealias ImageInput = H2OImageInput
+    public typealias DecideResult = H2ODecideResult
 
     public enum RuntimeError: Error, LocalizedError {
         case missingFunction(String)
@@ -481,8 +426,9 @@ public final class H2ODecider: @unchecked Sendable {
         trim: Bool = true,
         preferHighRes: Bool = false
     ) async throws -> DecideResult {
-        var names = options.map(\.name)
-        var descs = options.map(\.description)
+        try H2ODecisionFormatter.validateOptions(options, type: qtype, maxOptions: config.wideLabels.count)
+        let names = options.map(\.name)
+        let descs = options.map(\.description)
 
         var imgEmbeds = [[Float16]]()
         var imgGrids = [(Int, Int, Int)]()
@@ -522,82 +468,21 @@ public final class H2ODecider: @unchecked Sendable {
             bidirectional: bidirectional
         )
 
-        let labelGroups = (0..<names.count).map { config.wideLabels[$0].tokenIds }
-        var lps = YFRCalibrator.logitsToOptionLogprobs(
-            readoutLogits: fwd.logits, labelTokenIdGroups: labelGroups, idToRow: config.idToRow
-        )
-        let rawT1 = YFRCalibrator.probabilities(logprobs: lps, temperature: 1.0)
-
-        if qtype == .noul {
-            let low = names.map { $0.lowercased() }
-            let tIdx = low.firstIndex(of: "true")
-                ?? low.firstIndex(where: { PromptContract.noulPositiveNames.contains($0) })
-                ?? 0
-            let order = [tIdx] + (0..<names.count).filter { $0 != tIdx }
-            names = order.map { names[$0] }
-            descs = order.map { descs[$0] }
-            lps = order.map { lps[$0] }
-        }
-
-        let tType = config.temperature(for: qtype.rawValue, nOptions: names.count, isImage: !images.isEmpty)
-        var probs = YFRCalibrator.probabilities(logprobs: lps, temperature: tType)
-        var betaUsed: Double? = nil
-
-        if useCalibrator && (qtype == .choice || qtype == .noul) {
-            let p1 = YFRCalibrator.toT1(probs, temperature: tType)
-            let x16 = YFRCalibrator.buildFeatures(
-                p1: p1, isYesNo: qtype == .noul, isImage: !images.isEmpty, inputTokens: ids.count
-            )
-            let calOut = calibrator.apply(p1: p1, x16: x16, residual4x2560FP16: fwd.auxResiduals)
-            probs = calOut.probs
-            betaUsed = calOut.beta
-        }
-
-        if qtype == .noul {
-            let floor = applyFloor ? config.noulFloor : 0.0
-            let py = YFRCalibrator.commitNoul(probs[0], floor: floor)
-            return DecideResult(
-                type: "noul", choice: nil, probabilities: nil, noul: py, score: nil,
-                confidence: nil, rawProbsT1: rawT1, seqLen: ids.count,
-                visionMs: visionMs, backboneMs: fwd.ms, betaUsed: betaUsed, idkAbstained: nil
-            )
-        }
-
-        if qtype == .score {
-            let scoreVal = probs.enumerated().reduce(0.0) { $0 + Double($1.offset) * $1.element }
-            let pMap = Dictionary(uniqueKeysWithValues: probs.enumerated().map { (String($0.offset), $0.element) })
-            return DecideResult(
-                type: "score", choice: nil, probabilities: pMap, noul: nil, score: scoreVal,
-                confidence: YFRCalibrator.confidenceScore(probs), rawProbsT1: rawT1, seqLen: ids.count,
-                visionMs: visionMs, backboneMs: fwd.ms, betaUsed: betaUsed, idkAbstained: nil
-            )
-        }
-
-        var pMap = Dictionary(uniqueKeysWithValues: zip(names, probs))
-        var bestChoice = names[probs.enumerated().max(by: { $0.element < $1.element })?.offset ?? 0]
-        var conf = YFRCalibrator.confidenceScore(probs)
-        var idkAbstained: Bool? = nil
-
-        if applyIDK, let idkName = YFRCalibrator.idkOption(names: names, descriptions: descs), config.idkCutoff > 0 {
-            let real = pMap.filter { $0.key != idkName }
-            let sReal = real.values.reduce(0, +)
-            let rn = real.mapValues { sReal > 0 ? ($0 / sReal) : (1.0 / Double(real.count)) }
-            let topReal = rn.values.max() ?? 0.0
-            let abstained = topReal < config.idkCutoff
-            idkAbstained = abstained
-            if abstained {
-                for n in names {
-                    pMap[n] = (n == idkName) ? config.idkCutoff : (1.0 - config.idkCutoff) * (rn[n] ?? 0.0)
-                }
-                bestChoice = idkName
-                conf = YFRCalibrator.confidenceScore(names.map { pMap[$0]! })
-            }
-        }
-
-        return DecideResult(
-            type: "choice", choice: bestChoice, probabilities: pMap, noul: nil, score: nil,
-            confidence: conf, rawProbsT1: rawT1, seqLen: ids.count,
-            visionMs: visionMs, backboneMs: fwd.ms, betaUsed: betaUsed, idkAbstained: idkAbstained
+        return H2ODecisionFormatter.formatDecision(
+            qtype: qtype,
+            names: names,
+            descs: descs,
+            logits: fwd.logits,
+            aux: fwd.auxResiduals,
+            seqLen: ids.count,
+            isImage: !images.isEmpty,
+            visionMs: visionMs,
+            backboneMs: fwd.ms,
+            serveConfig: config,
+            calibrator: calibrator,
+            useCalibrator: useCalibrator,
+            applyIDK: applyIDK,
+            applyFloor: applyFloor
         )
     }
 

@@ -1,3 +1,4 @@
+internal import CH2OMetalShaderABI
 import Foundation
 import H2OLightningHost
 import Metal
@@ -18,15 +19,15 @@ public struct EncodedImageBuffer: @unchecked Sendable {
 ///   - GPU bit-exact Pillow 22-bit BICUBIC resize + merge-block packing
 ///   - FP16 -> FP32 `mpp::tensor_ops::matmul2d` GEMMs + FP32 residuals & LayerNorm (zero block-23 FP16 overflow!)
 ///   - Metal 4 MPP FlashAttention-2 (8 KB shared memory, zero `[16, N, N]` DRAM materialization)
-public final class MetalVisionEncoder: @unchecked Sendable {
-    public enum VisionError: Error, LocalizedError {
+internal final class MetalVisionEncoder: @unchecked Sendable {
+    internal enum VisionError: Error, LocalizedError {
         case invalidDimensions(width: Int, height: Int, reason: String)
         case invalidRGBLength(actual: Int, expected: Int)
         case unsupportedBucket(String)
         case allocationFailed(name: String, bytes: Int)
         case gpuExecutionFailed(stage: String, status: MTLCommandBufferStatus, underlying: String?)
 
-        public var errorDescription: String? {
+        internal var errorDescription: String? {
             switch self {
             case .invalidDimensions(let w, let h, let reason):
                 return "Invalid vision input dimensions \(w)x\(h): \(reason)"
@@ -295,6 +296,32 @@ public final class MetalVisionEncoder: @unchecked Sendable {
             self.cachedVKsize = tab.ksize
             refreshScratchBytes()
         }
+    }
+
+    /// Release all lazy patch, resize, and bicubic coefficient scratch buffers (reclaiming up to ~95 MiB).
+    internal func releaseScratchMemory() {
+        allocN = 0
+        rgbBuf = nil
+        horizBuf = nil
+        patchesBuf = nil
+        xFP32 = nil
+        normedFP16 = nil
+        qHead = nil
+        kHead = nil
+        vHead = nil
+        attnOutFP16 = nil
+        mlpFP16 = nil
+        hXminBuf = nil
+        hCntBuf = nil
+        hCoeffBuf = nil
+        vXminBuf = nil
+        vCntBuf = nil
+        vCoeffBuf = nil
+        cachedHKey = (-1, -1)
+        cachedVKey = (-1, -1)
+        cachedHKsize = 0
+        cachedVKsize = 0
+        refreshScratchBytes()
     }
 
     private func releaseOversizedTransients() {

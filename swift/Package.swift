@@ -3,7 +3,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "H2OLightningCoreAI",
+    name: "H2OLightning",
     platforms: [
         .macOS("26.2"),
     ],
@@ -31,10 +31,14 @@ let package = Package(
             path: "Sources/H2OLightningHost"
         ),
         .target(
+            name: "CH2OMetalShaderABI",
+            path: "Sources/CH2OMetalShaderABI"
+        ),
+        .target(
             name: "H2OLightningMetal",
-            dependencies: ["H2OLightningHost"],
+            dependencies: ["H2OLightningHost", "CH2OMetalShaderABI"],
             path: "Sources/H2OLightningMetal",
-            exclude: ["Shaders"],
+            exclude: ["Shaders", "Resources/H2OLightningShaders.sha256"],
             resources: [
                 .copy("Resources/H2OLightningShaders.metallib")
             ],
@@ -59,7 +63,7 @@ let package = Package(
         ),
         .testTarget(
             name: "H2OLightningMetalTests",
-            dependencies: ["H2OLightningMetal", "H2OLightningHost"],
+            dependencies: ["H2OLightningMetal", "H2OLightningHost", "CH2OMetalShaderABI"],
             path: "Tests/H2OLightningMetalTests"
         ),
     ]
