@@ -239,21 +239,6 @@ kernel void vit_layernorm_fp32_to_fp16(
     }
 }
 
-// Cast FP32 buffer to FP16 (e.g., ViT GELU output [N, 4096] float -> half for fc2 MPP GEMM)
-kernel void cast_fp32_to_fp16(
-    const device float* src [[buffer(0)]],
-    device half* dst [[buffer(1)]],
-    constant uint& count [[buffer(2)]],
-    uint idx [[thread_position_in_grid]])
-{
-    uint i4 = idx * 4u;
-    if (i4 + 3u < count) {
-        *reinterpret_cast<device half4*>(dst + i4) = half4(*reinterpret_cast<const device float4*>(src + i4));
-    } else {
-        for (uint k = i4; k < count && k < i4 + 4u; ++k) dst[k] = half(src[k]);
-    }
-}
-
 // ============================================================================
 // 5. GPU Bit-Exact Pillow 22-bit Fixed-Point Separable BICUBIC + Merge-Block Pack
 //    Pass A (Horizontal): rgb [inH, inW, 3] uint8 -> horiz [inH, outW, 3] uint8

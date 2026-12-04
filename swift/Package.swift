@@ -40,7 +40,6 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedFramework("Metal"),
-                .linkedFramework("MetalPerformancePrimitives"),
             ]
         ),
         .target(
@@ -55,7 +54,7 @@ let package = Package(
         ),
         .testTarget(
             name: "H2OLightningCoreAITests",
-            dependencies: ["H2OLightningCoreAI", "H2OLightningHost"],
+            dependencies: ["H2OLightningHost"],
             path: "Tests/H2OLightningCoreAITests"
         ),
         .testTarget(

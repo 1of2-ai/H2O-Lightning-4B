@@ -1,7 +1,9 @@
+@_exported import H2OLightningHost
+
+#if canImport(CoreAI)
 import CoreAI
 import CoreGraphics
 import Foundation
-@_exported import H2OLightningHost
 
 /// High-level Swift 6 Core AI runtime for H2O-Lightning-4B v2.0.3 (macOS 27.2+ Apple Silicon GPU).
 ///
@@ -742,3 +744,4 @@ public final class H2ODecider: @unchecked Sendable {
         return Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
     }
 }
+#endif
