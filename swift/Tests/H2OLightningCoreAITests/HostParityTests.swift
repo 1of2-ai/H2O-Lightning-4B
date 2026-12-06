@@ -4,10 +4,10 @@ import Testing
 
 struct HostParityTests {
     static let repoRoot: URL = {
-        // Tests run inside swift/ or repo root; walk up until models/h2o-lightning-4b-v2.0.3 exists
         var cur = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<8 {
-            if FileManager.default.fileExists(atPath: cur.appendingPathComponent("models/h2o-lightning-4b-v2.0.3").path) {
+            if FileManager.default.fileExists(atPath: cur.appendingPathComponent("Package.swift").path)
+                || FileManager.default.fileExists(atPath: cur.appendingPathComponent("swift/Package.swift").path) {
                 return cur
             }
             cur = cur.deletingLastPathComponent()
@@ -15,9 +15,22 @@ struct HostParityTests {
         return URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
     }()
 
-    static let modelDir = repoRoot.appendingPathComponent("models/h2o-lightning-4b-v2.0.3")
+    static let modelDir: URL = {
+        let candidates = [
+            repoRoot.appendingPathComponent("models/h2o-lightning-4b-v2.0.3"),
+            repoRoot.appendingPathComponent("exports/release/H2O-Lightning-4B-Metal-v2.0.3"),
+            repoRoot.appendingPathComponent("exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3"),
+        ]
+        return candidates.first {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("tokenizer/tokenizer.json").path)
+        } ?? candidates[0]
+    }()
 
-    @Test func tokenizerMatchesAll24ContractProbes() throws {
+    static var hasLocalModelDir: Bool {
+        FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("tokenizer/tokenizer.json").path)
+    }
+
+    @Test(.enabled(if: HostParityTests.hasLocalModelDir)) func tokenizerMatchesAll24ContractProbes() throws {
         let tok = try Qwen35Tokenizer(tokenizerJSONURL: Self.modelDir.appendingPathComponent("tokenizer/tokenizer.json"))
         let data = try Data(contentsOf: Self.modelDir.appendingPathComponent("tokenizer_contract.json"))
         let obj = try JSONSerialization.jsonObject(with: data) as! [String: Any]
@@ -54,7 +67,7 @@ struct HostParityTests {
         #expect(c[0] == 1.0 && s[0] == 0.0)
     }
 
-    @Test func calheadLoadsAndVerifiesMD5() throws {
+    @Test(.enabled(if: HostParityTests.hasLocalModelDir)) func calheadLoadsAndVerifiesMD5() throws {
         let cal = try YFRCalibrator(modelDir: Self.modelDir)
         #expect(cal.d == 32)
         #expect(cal.nets.count == 3)

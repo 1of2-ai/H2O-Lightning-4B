@@ -17,5 +17,7 @@ work/
 *.pth
 *.npz
 .DS_Store
+.build/
+.swiftpm/
 swift/.build/
 swift/.swiftpm/

@@ -28,16 +28,21 @@ let package = Package(
     targets: [
         .target(
             name: "H2OLightningHost",
-            path: "Sources/H2OLightningHost"
+            path: "swift/Sources/H2OLightningHost",
+            linkerSettings: [
+                .linkedFramework("Accelerate"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
+            ]
         ),
         .target(
             name: "CH2OMetalShaderABI",
-            path: "Sources/CH2OMetalShaderABI"
+            path: "swift/Sources/CH2OMetalShaderABI"
         ),
         .target(
             name: "H2OLightningMetal",
             dependencies: ["H2OLightningHost", "CH2OMetalShaderABI"],
-            path: "Sources/H2OLightningMetal",
+            path: "swift/Sources/H2OLightningMetal",
             exclude: ["Shaders", "Resources/H2OLightningShaders.sha256"],
             resources: [
                 .copy("Resources/H2OLightningShaders.metallib")
@@ -49,22 +54,22 @@ let package = Package(
         .target(
             name: "H2OLightningCoreAI",
             dependencies: ["H2OLightningHost"],
-            path: "Sources/H2OLightningCoreAI"
+            path: "swift/Sources/H2OLightningCoreAI"
         ),
         .executableTarget(
             name: "H2OLightningCLI",
             dependencies: ["H2OLightningMetal", "H2OLightningCoreAI"],
-            path: "Sources/H2OLightningCLI"
+            path: "swift/Sources/H2OLightningCLI"
         ),
         .testTarget(
             name: "H2OLightningCoreAITests",
             dependencies: ["H2OLightningHost"],
-            path: "Tests/H2OLightningCoreAITests"
+            path: "swift/Tests/H2OLightningCoreAITests"
         ),
         .testTarget(
             name: "H2OLightningMetalTests",
             dependencies: ["H2OLightningMetal", "H2OLightningHost", "CH2OMetalShaderABI"],
-            path: "Tests/H2OLightningMetalTests"
+            path: "swift/Tests/H2OLightningMetalTests"
         ),
     ]
 )

@@ -474,7 +474,8 @@ struct H2OLightningCLI {
         }
         var srcCur = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<8 {
-            if fm.fileExists(atPath: srcCur.appendingPathComponent("swift/Package.swift").path) {
+            if fm.fileExists(atPath: srcCur.appendingPathComponent("Package.swift").path)
+                || fm.fileExists(atPath: srcCur.appendingPathComponent("swift/Package.swift").path) {
                 let candidate = srcCur.appendingPathComponent(relPath)
                 if fm.fileExists(atPath: candidate.path) {
                     return candidate.path

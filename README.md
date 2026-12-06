@@ -31,10 +31,20 @@ Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** infe
 
 ## Choosing Between the Two Metal Weight Profiles
 
-| Bundle | Recipe | File Size | Active Backbone | Heldout Mean `raw_dp` | Heldout `Box` GT IoU | Best For |
+Pre-packed release bundles (weights, tokenizer, calibrator, serving contract, receipts, and `SHA256SUMS`) are published on Hugging Face:
+
+| Bundle / Hugging Face Repo | Recipe | File Size | Active Backbone | Heldout Mean `raw_dp` | Heldout `Box` GT IoU | Best For |
 |---|---|---:|---:|---:|---:|---|
-| **`H2O-Lightning-4B-Metal-v2.0.3`** | `affine_q4_q8_g32` (`128` `int8`, `72` `uint4`) | `4.075 GiB` | `2.848 GiB` | **`0.0036`** (4× tighter than Core AI) | **`0.965`** | 16 GB+ Macs, M3/M4 Max & Ultra (peak prefill speed + tightest parity) |
-| **`H2O-Lightning-4B-Metal-Compact-v2.0.3`** | `affine_q4_all_g32` (`13` `int8` L0/L31, `187` `uint4`) | `3.404 GiB` | **`2.174 GiB`** | **`0.0044`** (3.3× tighter than Core AI) | **`0.956`** | **8 GB Macs**, bandwidth-bound Base/Pro chips (**-24% weight traffic**), and M5/M6 NAX (`uint4b_format`) |
+| **[`1of2/h2o-lightning-4b-metal-q4q8`](https://huggingface.co/1of2/h2o-lightning-4b-metal-q4q8)** (`H2O-Lightning-4B-Metal-v2.0.3`) | `affine_q4_q8_g32` (`128` `int8`, `72` `uint4`) | `4.075 GiB` | `2.848 GiB` | **`0.0036`** (4× tighter than Core AI) | **`0.965`** | 16 GB+ Macs, M3/M4 Max & Ultra (peak prefill speed + tightest parity) |
+| **[`1of2/h2o-lightning-4b-metal-q4`](https://huggingface.co/1of2/h2o-lightning-4b-metal-q4)** (`H2O-Lightning-4B-Metal-Compact-v2.0.3`) | `affine_q4_all_g32` (`13` `int8` L0/L31, `187` `uint4`) | `3.404 GiB` | **`2.174 GiB`** | **`0.0044`** (3.3× tighter than Core AI) | **`0.956`** | **8 GB Macs**, bandwidth-bound Base/Pro chips (**-24% weight traffic**), and M5/M6 NAX (`uint4b_format`) |
+
+```bash
+# Standard Q4/Q8 (16 GB+ Macs)
+hf download 1of2/h2o-lightning-4b-metal-q4q8 --local-dir exports/release/H2O-Lightning-4B-Metal-v2.0.3
+
+# Compact Q4 (8 GB+ Macs / bandwidth-bound Base & Pro / M5+ NAX)
+hf download 1of2/h2o-lightning-4b-metal-q4 --local-dir exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3
+```
 
 ## Verified Gate Summary (M4 Max, macOS 27.2.1, Xcode 27.2)
 
@@ -50,10 +60,19 @@ Bare-metal **Swift 6.4 + Metal 4.0 / `MetalPerformancePrimitives` (`MPP`)** infe
 
 ## Quick Usage (Swift 6.4, Pure Metal 4, macOS 26.2+)
 
+Add the SwiftPM dependency in `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/1of2-ai/H2O-Lightning-4B", from: "1.0.0"),
+]
+```
+
 ```swift
 import H2OLightningMetal
 
 // Auto-detects M1..M6 GPU tier & picks q4q8 or q4_compact inside bundleDir (<20 ms mmap!)
+// Also available non-blocking off MainActor: `try await H2OMetalDecider.loadAsync(bundleDir: ...)`
 let decider = try H2OMetalDecider(bundleDir: metalBundleDir)
 
 // 1. Two-way text decision (~64-81 ms warm on M4 Max)
@@ -91,20 +110,20 @@ try decider.releaseTransientMemory(includeStatefulCaches: true)
 # Recompile Metal 4.0 + MPP shader library (macOS 26.2+) and verify M1..M6 offline translation
 ./swift/build_metallib.sh --verify-archs
 
-# Run all 34 Swift unit, kernel, SDK, hardening, occupancy, memory-budget & cross-chip parity tests
-cd swift && swift test
+# Run all Swift unit, kernel, SDK, hardening, occupancy, memory-budget & cross-chip parity tests
+swift test
 
 # Build release CLI and benchmark either bundle (optional --profile & --nax-mode flags)
 swift build -c release
 .build/release/h2o-lightning-cli bench \
   --backend metal \
-  --bundle ../exports/release/H2O-Lightning-4B-Metal-v2.0.3 \
-  --image ../work/fixtures/images/dev_checkout_ui.png
+  --bundle exports/release/H2O-Lightning-4B-Metal-v2.0.3 \
+  --image work/fixtures/images/dev_checkout_ui.png
 
 # Simulate 8 GB M1 Base or M5 Max native NAX profile
 .build/release/h2o-lightning-cli probe \
   --backend metal \
-  --bundle ../exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3 \
+  --bundle exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3 \
   --profile m1-base
 ```
 

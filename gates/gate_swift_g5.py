@@ -46,6 +46,9 @@ def main() -> None:
         cli_path = root / args.cli
     else:
         candidates = [
+            root / ".build/out/Products/Release/h2o-lightning-cli",
+            root / ".build/release/h2o-lightning-cli",
+            root / ".build/arm64-apple-macosx/release/h2o-lightning-cli",
             root / "swift/.build/out/Products/Release/h2o-lightning-cli",
             root / "swift/.build/release/h2o-lightning-cli",
             root / "swift/.build/arm64-apple-macosx/release/h2o-lightning-cli",

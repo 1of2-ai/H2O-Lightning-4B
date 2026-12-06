@@ -228,4 +228,9 @@ public struct MetalDeviceProfile: Sendable, Equatable, Codable {
             "default_initial_max_seq": defaultInitialMaxSeq,
         ]
     }
+
+    public var summary: String {
+        let naxStr = useNAXKernels ? (useNativeQuantMPP ? "NAX-native" : "NAX-tiled") : "MPP-tiled"
+        return "\(deviceName) [tier=\(tier.rawValue), scale=\(scale.rawValue), ws=\(String(format: "%.1f", workingSetGiB))GiB, qmm=\(naxStr), qmvMaxM=\(qmvMaxM), splitK=\(decodeSplitK), initMaxSeq=\(defaultInitialMaxSeq)]"
+    }
 }

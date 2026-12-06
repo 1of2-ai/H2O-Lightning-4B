@@ -346,7 +346,7 @@ def run_preflight_audit(stage_dir: Path, repo_id: str) -> None:
         raise RuntimeError(f"[{repo_id}] Found symlinks in staged dir: {symlinks}")
 
     # 2. Zero leaked local paths across text/json/md files
-    forbidden = re.compile(r"(/Users/|/home/|mlockyer)")
+    forbidden = re.compile(r"(/Users/|/home/|C:\\Users\\)")
     for p in stage_dir.rglob("*"):
         if p.is_file() and p.suffix in (".md", ".json", ".yaml", ".yml", ".txt", "") and p.stat().st_size < 2_000_000:
             if p.name in ("LICENSE", "LICENSE-APACHE-2.0", "LICENSE-cygnet", "LICENSE-flexdm", "LICENSE-wcole3", "NOTICE", "SHA256SUMS") or p.suffix in (".md", ".json", ".yaml", ".yml"):

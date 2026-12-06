@@ -109,6 +109,9 @@ def resolve_cli(cli_arg: str | None, allow_stale: bool) -> Path:
         cli = resolve_input_path(cli_arg)
     else:
         candidates = [
+            ROOT / ".build/release/h2o-lightning-cli",
+            ROOT / ".build/arm64-apple-macosx/release/h2o-lightning-cli",
+            ROOT / ".build/out/Products/Release/h2o-lightning-cli",
             ROOT / "swift/.build/release/h2o-lightning-cli",
             ROOT / "swift/.build/arm64-apple-macosx/release/h2o-lightning-cli",
             ROOT / "swift/.build/out/Products/Release/h2o-lightning-cli",
@@ -116,7 +119,7 @@ def resolve_cli(cli_arg: str | None, allow_stale: bool) -> Path:
         existing = [p for p in candidates if p.exists()]
         if not existing:
             raise SystemExit(
-                "No release h2o-lightning-cli binary found. Build with: cd swift && swift build -c release"
+                "No release h2o-lightning-cli binary found. Build with: swift build -c release"
             )
         cli = max(existing, key=lambda p: p.stat().st_mtime)
 
@@ -137,7 +140,7 @@ def resolve_cli(cli_arg: str | None, allow_stale: bool) -> Path:
         if newest_src is not None and newest_mtime > cli_mtime + 1.0:
             raise SystemExit(
                 f"Refusing to run gate with stale CLI binary '{cli}' (older than '{newest_src.relative_to(ROOT)}'). "
-                f"Rebuild with 'cd swift && swift build -c release' or pass --allow-stale-cli."
+                f"Rebuild with 'swift build -c release' or pass --allow-stale-cli."
             )
     return cli
 

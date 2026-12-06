@@ -360,7 +360,7 @@ struct MetalHardeningRegressionTests {
 
     // MARK: - 2. Concurrency & Cancellation Regression (H1, M11)
 
-    @Test func concurrentDecideBatchAndVisionNoCorruption() async throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalBundle)) func concurrentDecideBatchAndVisionNoCorruption() async throws {
         let decider = try H2OMetalDecider(modelDir: MetalTestHarness.modelDir, weightsURL: MetalTestHarness.weightsURL)
         let opts = [
             H2OMetalDecider.OptionItem(name: "paris", description: "Paris, France"),
@@ -376,8 +376,7 @@ struct MetalHardeningRegressionTests {
         #expect(refParis.choice == "paris")
         #expect(refTokyo.choice == "tokyo")
 
-        let imgURL = MetalTestHarness.repoRoot.appendingPathComponent("work/fixtures/images/dev_checkout_ui.png")
-        let imgInput = try H2OMetalDecider.ImageInput(url: imgURL, bucket: .s448)
+        let imgInput = try MetalTestHarness.sampleImage(bucket: .s448)
 
         // 20 concurrent calls alternating Paris vs Tokyo + concurrent vision encodes on the SAME H2OMetalDecider!
         try await withThrowingTaskGroup(of: (Int, H2OMetalDecider.DecideResult).self) { group in
@@ -467,7 +466,7 @@ struct MetalHardeningRegressionTests {
 
     // MARK: - 4. Stateful `boxCtx` Overflow Fails Fast (H3)
 
-    @Test func statefulBoxCtxOverflowThrowsFailFast() throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalBundle)) func statefulBoxCtxOverflowThrowsFailFast() throws {
         let decider = try H2OMetalDecider(
             modelDir: MetalTestHarness.modelDir,
             weightsURL: MetalTestHarness.weightsURL,
@@ -511,8 +510,7 @@ struct MetalHardeningRegressionTests {
         }
 
         // 3. localizeBox with image (196 vision tokens > boxCtx 64) throws fail-fast before GPU write!
-        let imgURL = MetalTestHarness.repoRoot.appendingPathComponent("work/fixtures/images/dev_checkout_ui.png")
-        let imgInput = try H2OMetalDecider.ImageInput(url: imgURL, bucket: .s448)
+        let imgInput = try MetalTestHarness.sampleImage(bucket: .s448)
         do {
             _ = try decider.localizeBox(instructions: "the retry button", image: imgInput)
             Issue.record("Expected contextLengthExceeded from localizeBox")
@@ -625,7 +623,7 @@ struct MetalHardeningRegressionTests {
 
     // MARK: - 6. Input, Contract, Profile & Prefix Parity Validation (M3, M7, M8, M10, L3-1/2/3, L1-1)
 
-    @Test func deciderInputAndContractValidation() throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalBundle)) func deciderInputAndContractValidation() throws {
         // L1-1: MetalDeviceProfile sanitizes non-finite/non-positive workingSetGiB
         for badGiB in [Double.nan, Double.infinity, -Double.infinity, -4.0, 0.0] {
             let p = MetalDeviceProfile(deviceName: "Test", tier: .dynamicCaching, scale: .base, workingSetGiB: badGiB)
@@ -689,8 +687,7 @@ struct MetalHardeningRegressionTests {
         }
 
         // L3-3: `encodedImages: []` with non-empty `images` still encodes images!
-        let imgURL = MetalTestHarness.repoRoot.appendingPathComponent("work/fixtures/images/dev_checkout_ui.png")
-        let imgInput = try H2OMetalDecider.ImageInput(url: imgURL, bucket: .s448)
+        let imgInput = try MetalTestHarness.sampleImage(bucket: .s448)
         let imgRes = try decider.decide(
             type: .choice, stateText: "", instructions: "Is a button visible?",
             options: [.init(name: "yes", description: "yes"), .init(name: "no", description: "no")],
@@ -714,7 +711,7 @@ struct MetalHardeningRegressionTests {
 
     // MARK: - 7. O(L log L) BPE Scaling & EXIF / sRGB / Alpha Un-Premultiplication (M12, M13)
 
-    @Test func tokenizerLinearScalingAndImageExifSRGB() throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalModelDir)) func tokenizerLinearScalingAndImageExifSRGB() throws {
         // M12: 8,000-char ASCII + 2,400-char CJK BPE must complete fast (< 250 ms even in Debug) and match exact tokens
         let tok = try Qwen35Tokenizer(tokenizerJSONURL: MetalTestHarness.modelDir.appendingPathComponent("tokenizer/tokenizer.json"))
         let longASCII = String(repeating: "abcdefghijklmnop", count: 500) // 8,000 chars single regex piece!
@@ -1100,15 +1097,14 @@ struct MetalHardeningRegressionTests {
         #expect(rawObj?["decode_split_k"] as? Int == original.decodeSplitK)
         let decoded = try JSONDecoder().decode(MetalDeviceProfile.self, from: encoded)
         #expect(decoded == original)
+        #expect(original.summary.contains(original.deviceName))
+        #expect(original.summary.contains(original.tier.rawValue))
     }
 
     // MARK: - 11. SDK Memory Release, BatchRequest Parity & Non-Blocking Async Entry Points
 
-    @Test func sdkReleaseTransientMemoryBatchParityAndAsyncAPI() async throws {
-        guard FileManager.default.fileExists(atPath: MetalTestHarness.weightsURL.path) else {
-            return
-        }
-        let decider = try H2OMetalDecider(
+    @Test(.enabled(if: MetalTestHarness.hasLocalBundle)) func sdkReleaseTransientMemoryBatchParityAndAsyncAPI() async throws {
+        let decider = try await H2OMetalDecider.loadAsync(
             modelDir: MetalTestHarness.modelDir,
             weightsURL: MetalTestHarness.weightsURL,
             initialMaxSeq: 256,
@@ -1196,8 +1192,8 @@ struct MetalHardeningRegressionTests {
         #expect(afterPartial.visionScratchBytes == 0)
         #expect(afterPartial.statefulCachesAllocated == true)
 
-        // releaseTransientMemory(includeStatefulCaches: true) frees stateful caches too (> 50 MiB)
-        try decider.releaseTransientMemory(includeStatefulCaches: true)
+        // releaseTransientMemoryAsync(includeStatefulCaches: true) frees stateful caches too (> 50 MiB)
+        try await decider.releaseTransientMemoryAsync(includeStatefulCaches: true)
         let afterFull = decider.memoryUsage
         #expect(afterFull.statefulCachesAllocated == false)
         #expect(afterFull.arenaScratchBytes < beforeRelease.arenaScratchBytes - 50 * 1024 * 1024)

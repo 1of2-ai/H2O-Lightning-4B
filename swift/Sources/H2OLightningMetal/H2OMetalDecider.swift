@@ -346,7 +346,18 @@ public final class H2OMetalDecider: @unchecked Sendable {
     ) throws {
         let q4q8 = bundleDir.appendingPathComponent("h2o_lightning_4b_q4q8.h2ometal")
         let compact = bundleDir.appendingPathComponent("h2o_lightning_4b_q4_compact.h2ometal")
-        let weightsURL = FileManager.default.fileExists(atPath: q4q8.path) ? q4q8 : compact
+        let weightsURL: URL
+        if FileManager.default.fileExists(atPath: q4q8.path) {
+            weightsURL = q4q8
+        } else if FileManager.default.fileExists(atPath: compact.path) {
+            weightsURL = compact
+        } else if let any = try? FileManager.default
+            .contentsOfDirectory(at: bundleDir, includingPropertiesForKeys: nil)
+            .first(where: { $0.pathExtension == "h2ometal" }) {
+            weightsURL = any
+        } else {
+            weightsURL = compact
+        }
         try self.init(
             modelDir: bundleDir,
             weightsURL: weightsURL,

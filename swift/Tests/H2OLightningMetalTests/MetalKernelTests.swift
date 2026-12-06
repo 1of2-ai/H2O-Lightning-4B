@@ -46,7 +46,8 @@ enum MetalTestHarness {
     static let repoRoot: URL = {
         var cur = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         for _ in 0..<8 {
-            if FileManager.default.fileExists(atPath: cur.appendingPathComponent("swift/Package.swift").path) {
+            if FileManager.default.fileExists(atPath: cur.appendingPathComponent("Package.swift").path)
+                || FileManager.default.fileExists(atPath: cur.appendingPathComponent("swift/Package.swift").path) {
                 return cur
             }
             cur = cur.deletingLastPathComponent()
@@ -54,8 +55,64 @@ enum MetalTestHarness {
         preconditionFailure("Could not locate repository root from \(#filePath)")
     }()
 
-    static var modelDir: URL { repoRoot.appendingPathComponent("models/h2o-lightning-4b-v2.0.3") }
-    static var weightsURL: URL { repoRoot.appendingPathComponent("exports/metal/h2o_lightning_4b_q4q8.h2ometal") }
+    static let modelDir: URL = {
+        let candidates = [
+            repoRoot.appendingPathComponent("models/h2o-lightning-4b-v2.0.3"),
+            repoRoot.appendingPathComponent("exports/release/H2O-Lightning-4B-Metal-v2.0.3"),
+            repoRoot.appendingPathComponent("exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3"),
+        ]
+        return candidates.first {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("tokenizer/tokenizer.json").path)
+        } ?? candidates[0]
+    }()
+
+    static let weightsURL: URL = {
+        let candidates = [
+            repoRoot.appendingPathComponent("exports/metal/h2o_lightning_4b_q4q8.h2ometal"),
+            repoRoot.appendingPathComponent("exports/release/H2O-Lightning-4B-Metal-v2.0.3/h2o_lightning_4b_q4q8.h2ometal"),
+            repoRoot.appendingPathComponent("exports/release/H2O-Lightning-4B-Metal-Compact-v2.0.3/h2o_lightning_4b_q4_compact.h2ometal"),
+        ]
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) } ?? candidates[0]
+    }()
+
+    static var hasLocalWeights: Bool {
+        FileManager.default.fileExists(atPath: weightsURL.path)
+    }
+
+    static var hasLocalModelDir: Bool {
+        FileManager.default.fileExists(atPath: modelDir.appendingPathComponent("tokenizer/tokenizer.json").path)
+    }
+
+    static var hasLocalBundle: Bool {
+        hasLocalWeights && hasLocalModelDir
+    }
+
+    static func sampleImage(bucket: VisionBucket? = nil) throws -> H2OImageInput {
+        let imgURL = repoRoot.appendingPathComponent("work/fixtures/images/dev_checkout_ui.png")
+        if FileManager.default.fileExists(atPath: imgURL.path) {
+            return try H2OImageInput(url: imgURL, bucket: bucket)
+        }
+        let width = 320
+        let height = 180
+        var rgb = [UInt8](repeating: 0, count: width * height * 3)
+        for y in 0..<height {
+            for x in 0..<width {
+                let idx = (y * width + x) * 3
+                let inBanner = y < 32
+                let inButton = x >= 110 && x < 210 && y >= 110 && y < 146
+                if inBanner {
+                    rgb[idx] = 220; rgb[idx + 1] = 48; rgb[idx + 2] = 48
+                } else if inButton {
+                    rgb[idx] = 32; rgb[idx + 1] = 110; rgb[idx + 2] = 230
+                } else {
+                    rgb[idx] = UInt8((x * 255) / width)
+                    rgb[idx + 1] = UInt8((y * 255) / height)
+                    rgb[idx + 2] = 240
+                }
+            }
+        }
+        return H2OImageInput(rgb: rgb, width: width, height: height, bucket: bucket)
+    }
 
     struct RNG {
         var state: UInt64 = 0x123456789ABCDEF0
@@ -228,7 +285,7 @@ enum MetalTestHarness {
 /// Gate M1: Isolated Metal 4.0 + MPP Kernel Mathematical Parity & Cross-Chip Verification.
 struct MetalKernelTests {
     // 1. Verify zero-copy mmap weight store loads < 500 ms and validates header
-    @Test func weightStoreMmapLoadsZeroCopy() throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalWeights)) func weightStoreMmapLoadsZeroCopy() throws {
         let ctx = try MetalTestHarness.context()
         let store = try MetalWeightStore(url: MetalTestHarness.weightsURL, device: ctx.device)
         #expect(store.manifest.format == "H2OMETL1")
@@ -934,12 +991,11 @@ struct MetalKernelTests {
     }
 
     // 8. Phase M2 Gate M-G1: MetalVisionEncoder across all 6 buckets — finite, non-zero, deterministic, zero repo writes!
-    @Test func visionEncoderAll6BucketsBenchmarkAndDump() throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalWeights)) func visionEncoderAll6BucketsBenchmarkAndDump() throws {
         let ctx = try MetalTestHarness.context()
         let store = try MetalWeightStore(url: MetalTestHarness.weightsURL, device: ctx.device)
         let encoder = try MetalVisionEncoder(device: ctx.device, queue: ctx.queue, store: store, pipelines: ctx.pipelines)
-        let imgURL = MetalTestHarness.repoRoot.appendingPathComponent("work/fixtures/images/dev_checkout_ui.png")
-        let decoded = try ImagePreprocess.loadRGB(from: imgURL)
+        let decoded = try MetalTestHarness.sampleImage()
 
         for bucket in VisionBucket.allBuckets {
             let run1 = try encoder.encode(rgb: decoded.rgb, width: decoded.width, height: decoded.height, bucket: bucket)
@@ -963,7 +1019,7 @@ struct MetalKernelTests {
     }
 
     // 9. Verify PrefixSession matches full one-way `decide` (raw probs, calibrated probs, betaUsed, repeat invariance!)
-    @Test func prefixSessionMatchesOneWayDecide() throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalBundle)) func prefixSessionMatchesOneWayDecide() throws {
         let decider = try H2OMetalDecider(modelDir: MetalTestHarness.modelDir, weightsURL: MetalTestHarness.weightsURL)
         let stateText = "Order #94821: 3x Mechanical Keyboard ($129 each), Shipping: Express 2-Day, Status: Delivered on Oct 14, Refund requested: Oct 16 citing broken spacebar."
         let opts = [
@@ -1009,7 +1065,7 @@ struct MetalKernelTests {
     }
 
     // 10. Verify packed multi-request decideBatch & decideWithPrefixBatch match single-item decide (including calibrated probs & .noul!)
-    @Test func packedBatchAndPrefixBatchParity() async throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalBundle)) func packedBatchAndPrefixBatchParity() async throws {
         let decider = try H2OMetalDecider(modelDir: MetalTestHarness.modelDir, weightsURL: MetalTestHarness.weightsURL)
         let opts1 = [
             H2OMetalDecider.OptionItem(name: "payments", description: "Payments & checkout service"),
@@ -1138,7 +1194,7 @@ struct MetalKernelTests {
     }
 
     // 12. Verify aliased GPU scratch arena + lazy caches + outlier shrink + lazy vision encoder budgets
-    @Test func scratchArenaMemoryBudget() throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalWeights)) func scratchArenaMemoryBudget() throws {
         let ctx = try MetalTestHarness.context()
         let arena512 = try MetalScratchArena(device: ctx.device, initialMaxSeq: 512)
         let mb512 = Double(arena512.allocatedBytes) / 1_048_576.0
@@ -1602,7 +1658,7 @@ struct MetalKernelTests {
     }
 
     // 17. End-to-End Cross-Chip Profile Parity (raw probs, calibrated probs, betaUsed across all 6 chip profiles!)
-    @Test func crossChipProfileEndToEndParity() throws {
+    @Test(.enabled(if: MetalTestHarness.hasLocalBundle)) func crossChipProfileEndToEndParity() throws {
         let opts = [
             H2OMetalDecider.OptionItem(name: "payments", description: "Payments & checkout service"),
             H2OMetalDecider.OptionItem(name: "web", description: "Marketing website"),
